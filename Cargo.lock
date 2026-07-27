@@ -339,7 +339,7 @@ dependencies = [
 [[package]]
 name = "hermit"
 version = "0.13.2"
-source = "git+https://github.com/hermit-os/hermit-rs.git?branch=main#2ab233479340800792cd108e4fb60e297fed53ec"
+source = "git+https://github.com/hermit-os/hermit-rs.git?branch=main#e7e129287e2e8e35a8efba896a5ea2919c58938d"
 dependencies = [
  "cc",
  "home",
