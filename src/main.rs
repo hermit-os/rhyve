@@ -1,4 +1,3 @@
-#![feature(allocator_api)]
 #![feature(ptr_as_uninit)]
 
 #[macro_use]
@@ -24,9 +23,12 @@ use rhyve_x86::*;
 use time::OffsetDateTime;
 use tokio::fs::{File, create_dir};
 use tokio::io::AsyncWriteExt;
+use x86_64::VirtAddr;
+use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::page::{
 	PageSize, Size2MiB as LargePageSize, Size4KiB as BasePageSize,
 };
+use x86_64::structures::paging::{OffsetPageTable, PageTable, Translate};
 
 use crate::fdt::Fdt;
 use crate::vcpu::VCpu;
@@ -41,7 +43,6 @@ const BOOT_STACK_TOP: u64 = 0x70000;
 
 unsafe extern "C" {
 	safe fn sys_get_processor_frequency() -> u16;
-	safe fn sys_virt_addr_to_phys_addr(virt_addr: usize) -> usize;
 }
 
 /// Host-memory services backed by the hermit kernel, handed to `rhyve-core`.
@@ -49,7 +50,14 @@ struct HermitHostMemory;
 
 impl rhyve_core::HostMemory for HermitHostMemory {
 	fn virtual_to_physical(&self, vaddr: u64) -> Option<u64> {
-		Some(sys_virt_addr_to_phys_addr(vaddr as usize) as u64)
+		let level_4_table = Cr3::read().0.start_address().as_u64() as *mut PageTable;
+		// SAFETY: The hermit kernel identity-maps the physical memory.
+		let page_table =
+			unsafe { OffsetPageTable::new(&mut *level_4_table, VirtAddr::new_truncate(0)) };
+
+		page_table
+			.translate_addr(VirtAddr::try_new(vaddr).ok()?)
+			.map(|paddr| paddr.as_u64())
 	}
 }
 
@@ -115,7 +123,7 @@ fn init_hypervisor(
 		},
 		load_info,
 		platform_info: PlatformInfo::Uhyve {
-			has_pci: false,
+			has_pci: true,
 			num_cpus: NonZero::new(1).unwrap(),
 			cpu_freq: Some(NonZero::new(cpu_freq * 1000).unwrap()),
 			boot_time: OffsetDateTime::from_unix_timestamp_nanos(

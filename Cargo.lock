@@ -339,7 +339,7 @@ dependencies = [
 [[package]]
 name = "hermit"
 version = "0.13.2"
-source = "git+https://github.com/hermit-os/hermit-rs.git?branch=main#2ab233479340800792cd108e4fb60e297fed53ec"
+source = "git+https://github.com/hermit-os/kernel.git?branch=main#78b970a3856e4d1cc97f1dc89f66ea33e270e5ca"
 dependencies = [
  "cc",
  "home",
@@ -1268,9 +1268,9 @@ checksum = "0592e1c9d151f854e6fd382574c3a0855250e1d9b2f99d9281c6e6391af352f1"
 
 [[package]]
 name = "x86_64"
-version = "0.15.4"
+version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7841fa0098ceb15c567d93d3fae292c49e10a7662b4936d5f6a9728594555ba"
+checksum = "be4ec631e1a81d50e46c35a4a00322bd076c47491b64c2fb10a7ffa89002c697"
 dependencies = [
  "bit_field",
  "bitflags",
