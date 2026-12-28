@@ -34,7 +34,7 @@ serde = { version = "1", features = ["derive"] }
 uhyve-interface = "0.3.0"
 
 [features]
-default = ["pci", "pci-ids", "fsgsbase", "kernel-stack", "acpi", "dns", "dhcpv4", "tcp", "udp", "virtio-net", "virtio-fs", "virtio-vsock", "loader"]
+default = ["pci", "pci-ids", "fsgsbase", "kernel-stack", "acpi", "dns", "dhcpv4", "tcp", "udp", "virtio-net", "virtio-blk", "virtio-fs", "virtio-vsock", "loader"]
 pci = ["hermit/pci"]
 pci-ids = ["hermit/pci-ids"]
 acpi = ["hermit/acpi"]
@@ -45,6 +45,7 @@ udp = ["hermit/udp"]
 dns = ["hermit/dns"]
 dhcpv4 = ["hermit/dhcpv4"]
 virtio-net = ["hermit/virtio-net"]
+virtio-blk = ["hermit/virtio-blk"]
 virtio-fs = ["hermit/virtio-fs"]
 virtio-vsock = ["hermit/virtio-vsock"]
 kernel-stack = ["hermit/kernel-stack"]
