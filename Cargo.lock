@@ -215,12 +215,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
-name = "cfg_aliases"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd16c4719339c4530435d38e511904438d07cce7950afa3718a84ac36c10e89e"
-
-[[package]]
 name = "colored"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -371,9 +365,9 @@ dependencies = [
 
 [[package]]
 name = "hermit-sync"
-version = "0.1.6"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3111d3f7c7088383182bb9807ecbcd2ed2be4a3c967d740b287b520d8cb8be75"
+checksum = "42d183b47b6b1d7c58ff211d665ced2ed7fb7d6b452a2c0d4ae2880a647275c6"
 dependencies = [
  "exclusive_cell",
  "generic_once_cell",
@@ -475,9 +469,9 @@ dependencies = [
 
 [[package]]
 name = "interrupt-mutex"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3257a88802f4c0857934e5c0bedd80f755a5a08afb1294c5188ca97e4a7f76c0"
+checksum = "23f5f7b1e09352d9fcac00d7df71b8414a8b827e30d4fcf2d7a653fc34db7528"
 dependencies = [
  "interrupts",
  "lock_api",
@@ -485,13 +479,9 @@ dependencies = [
 
 [[package]]
 name = "interrupts"
-version = "0.1.5"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1ccb0bdc9cefc5772ebc23d9bd94aabf408ab6753735f1936ac6ed7e714c8c6"
-dependencies = [
- "cfg-if",
- "nix",
-]
+checksum = "50bbb59c47a9cbc081a8ac5ba94873d3058d88cff284c07a8eb7da0df3857d81"
 
 [[package]]
 name = "itoa"
@@ -580,18 +570,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nix"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2156c4fce2f8df6c499cc1c763e4394b7482525bf2a9701c9d79d215f519e4"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -664,9 +642,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "one-shot-mutex"
-version = "0.1.1"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c32f39cf70e43cb1488b67fd6adbc9c0ccaac00fe751ee0d02f82fcfe6267e2"
+checksum = "cbb10614a03e671fcbb7f1421656788f9a761aab44563b83b07140c354fa9334"
 dependencies = [
  "lock_api",
 ]
