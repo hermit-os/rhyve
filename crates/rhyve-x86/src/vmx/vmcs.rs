@@ -794,7 +794,7 @@ impl Vmcs {
 	pub fn init(&mut self) {
 		let msr = Msr::new(IA32_VMX_BASIC);
 		self.revision_id = unsafe { msr.read() as u32 };
-		self.revision_id.set_bit(31, false);
+		BitMut::set_bit(&mut self.revision_id, 31, false);
 	}
 
 	/// Configures the VM-execution, VM-entry and VM-exit control fields.

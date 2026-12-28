@@ -50,23 +50,12 @@ jobs:
     - uses: mkroening/rust-toolchain-toml@main
     - name: Show CPU features
       run: lscpu
-    - name: Checkout kernel
-      run: |
-        cd ..
-        git clone https://github.com/hermit-os/kernel.git
-        cd kernel
-        git checkout rhyve
-        cd /home/runner/work/rhyve
     - name: Build dev profile
       run: cargo build
-      env:
-        HERMIT_MANIFEST_DIR: /home/runner/work/rhyve/kernel
     - name: Build release profile
       run: cargo build --release
-      env:
-        HERMIT_MANIFEST_DIR: /home/runner/work/rhyve/kernel
     - name: Download loader
-      run: gh release download --repo hermit-os/loader --pattern hermit-loader-x86_64
+      run: gh release download loader-0.5.9 --repo hermit-os/kernel --pattern hermit-loader-x86_64-multiboot --output hermit-loader-x86_64
     - name: Install QEMU
       run: |
         sudo apt-get update
@@ -78,8 +67,6 @@ jobs:
         sudo udevadm trigger --name-match=kvm
     - name: Run hello_world in a rhyve VM
       timeout-minutes: 10
-      env:
-        HERMIT_MANIFEST_DIR: /home/runner/work/rhyve/kernel
       run: |
         set -euo pipefail
 
