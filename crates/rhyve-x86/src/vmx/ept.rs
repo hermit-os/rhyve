@@ -171,9 +171,9 @@ impl Ept {
 		pdpt.entries[0] =
 			host_physical((&*pd as *const Table).cast())? | EPT_READ | EPT_WRITE | EPT_EXECUTE;
 
-		for i in 0..num_pts {
+		for (i, pd_entry) in pd.entries.iter_mut().enumerate().take(num_pts) {
 			let mut pt = alloc_table()?;
-			for j in 0..ENTRY_COUNT {
+			for (j, pt_entry) in pt.entries.iter_mut().enumerate() {
 				let page_idx = i * ENTRY_COUNT + j;
 				if page_idx >= num_pages {
 					break;
@@ -182,9 +182,9 @@ impl Ept {
 				// SAFETY: `gpa < size`, so the resulting pointer stays inside the
 				// guest buffer; it is only used to query its physical address.
 				let hpa = host_physical(unsafe { guest_base.add(gpa) })?;
-				pt.entries[j] = hpa | EPT_READ | EPT_WRITE | EPT_EXECUTE | EPT_MEMORY_TYPE_WB;
+				*pt_entry = hpa | EPT_READ | EPT_WRITE | EPT_EXECUTE | EPT_MEMORY_TYPE_WB;
 			}
-			pd.entries[i] =
+			*pd_entry =
 				host_physical((&*pt as *const Table).cast())? | EPT_READ | EPT_WRITE | EPT_EXECUTE;
 			pts.push(pt);
 		}
