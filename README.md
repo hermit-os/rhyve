@@ -23,6 +23,10 @@ serial output stream back to your browser.
   ```sh
   gh release download loader-0.5.9 --repo hermit-os/kernel --pattern hermit-loader-x86_64-multiboot --output hermit-loader-x86_64
   ```
+- A FAT-formatted **disk image** (`disk.img`), on which rhyve stores the guest images:
+  ```sh
+  truncate -s 256M disk.img && mkfs.vfat disk.img
+  ```
 - A Hermit [**guest image**](https://github.com/hermit-os/kernel/tree/main/examples)
   to run — any Hermit unikernel application binary. A
   ready-made `hello_world` is included under `data/x86_64/`.
@@ -76,8 +80,8 @@ curl -N -X POST http://localhost:9975/run/hello
 | Method & path        | Description                                                                                      |
 |----------------------|--------------------------------------------------------------------------------------------------|
 | `GET  /`             | The upload page.                                                                                 |
-| `PUT  /image/{name}` | Store the request body as `/image/{name}`.                                                       |
-| `POST /run/{name}`   | Boot `/image/{name}` as the guest; the response body streams its serial output and ends when the guest shuts down. |
+| `PUT  /image/{name}` | Store the request body as `{name}` on the disk.                                                       |
+| `POST /run/{name}`   | Boot the stored image `{name}` as the guest; the response body streams its serial output and ends when the guest shuts down. |
 
 Each run gives the guest 256 MiB of memory and ends when the guest writes its
 exit port (e.g. `0xf4`), which closes the response stream.
