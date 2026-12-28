@@ -19,7 +19,10 @@ serial output stream back to your browser.
   cat /sys/module/kvm_amd/parameters/nested      # AMD   — should print Y/1
   ```
 - The Hermit **loader** (`hermit-loader-x86_64`) reachable by the QEMU runner in
-  `.cargo/config.toml`.
+  `.cargo/config.toml`:
+  ```sh
+  gh release download loader-0.5.9 --repo hermit-os/kernel --pattern hermit-loader-x86_64-multiboot --output hermit-loader-x86_64
+  ```
 - A Hermit [**guest image**](https://github.com/hermit-os/kernel/tree/main/examples)
   to run — any Hermit unikernel application binary. A
   ready-made `hello_world` is included under `data/x86_64/`.

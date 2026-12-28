@@ -55,7 +55,7 @@ jobs:
     - name: Build release profile
       run: cargo build --release
     - name: Download loader
-      run: gh release download --repo hermit-os/loader --pattern hermit-loader-x86_64
+      run: gh release download loader-0.5.9 --repo hermit-os/kernel --pattern hermit-loader-x86_64-multiboot --output hermit-loader-x86_64
     - name: Install QEMU
       run: |
         sudo apt-get update
