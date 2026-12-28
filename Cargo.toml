@@ -23,7 +23,7 @@ log = "0.4"
 simple_logger = "5.2"
 x86_64 = "0.15"
 hermit-entry = { version = "0.10.10", features = ["loader"] }
-hermit-sync = "0.1"
+hermit-sync = "0.2"
 time = { version = "0.3", default-features = false }
 vm-fdt = { version = "0.3", default-features = false, features = ["alloc"] }
 hermit = { git = "https://github.com/hermit-os/kernel.git", branch = "main", default-features = false }
