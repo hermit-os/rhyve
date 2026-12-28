@@ -123,7 +123,7 @@ fn init_hypervisor(
 		},
 		load_info,
 		platform_info: PlatformInfo::Uhyve {
-			has_pci: false,
+			has_pci: true,
 			num_cpus: NonZero::new(1).unwrap(),
 			cpu_freq: Some(NonZero::new(cpu_freq * 1000).unwrap()),
 			boot_time: OffsetDateTime::from_unix_timestamp_nanos(
