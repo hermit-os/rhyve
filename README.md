@@ -20,24 +20,16 @@ serial output stream back to your browser.
   ```
 - The Hermit **loader** (`hermit-loader-x86_64`) reachable by the QEMU runner in
   `.cargo/config.toml`.
-- A Hermit [**guest image**]((https://github.com/hermit-os/hermit-rs)) 
+- A Hermit [**guest image**](https://github.com/hermit-os/kernel/tree/main/examples)
   to run — any Hermit unikernel application binary. A
   ready-made `hello_world` is included under `data/x86_64/`.
 
-rhyve must be built against a Hermit kernel that provides the
-`sys_virt_addr_to_phys_addr` syscall (it translates host-virtual to
-host-physical addresses for the nested page tables). This function is
-provided by the kernel of the branch `rhyve`. Checkout this branch
-on your local device
+Cargo fetches the [Hermit kernel](https://github.com/hermit-os/kernel) and builds
+it together with rhyve. To use a local checkout instead, pass a patch to Cargo:
 
 ```sh
-$ git clone git@github.com:hermit-os/kernel.git
-$ cd kernel
-$ git checkout rhyve
+cargo build --release --config 'patch."https://github.com/hermit-os/kernel.git".hermit.path="/path/to/kernel/crates/hermit"'
 ```
-
-By building `rhyve`, the environment variable `HERMIT_MANIFEST_DIR` should
-point to the location of the kernel, which provides to `sys_virt_addr_to_phys_addr`.
 
 ## Building and running
 
@@ -46,7 +38,7 @@ configured in `.cargo/config.toml`. Always use a **release** build (the debug
 build does not boot reliably):
 
 ```sh
-HERMIT_MANIFEST_DIR=/path/to/hermit/kernel cargo run --release
+cargo run --release
 ```
 
 Once it is up you will see a line like:
