@@ -131,9 +131,9 @@ impl Npt {
 		pml4.entries[0] = host_physical((&*pdpt as *const Table).cast())? | NPT_TABLE;
 		pdpt.entries[0] = host_physical((&*pd as *const Table).cast())? | NPT_TABLE;
 
-		for i in 0..num_pts {
+		for (i, pd_entry) in pd.entries.iter_mut().enumerate().take(num_pts) {
 			let mut pt = alloc_table()?;
-			for j in 0..ENTRY_COUNT {
+			for (j, pt_entry) in pt.entries.iter_mut().enumerate() {
 				let page_idx = i * ENTRY_COUNT + j;
 				if page_idx >= num_pages {
 					break;
@@ -142,9 +142,9 @@ impl Npt {
 				// SAFETY: `gpa < size`, so the resulting pointer stays inside the
 				// guest buffer; it is only used to query its physical address.
 				let hpa = host_physical(unsafe { guest_base.add(gpa) })?;
-				pt.entries[j] = hpa | NPT_LEAF;
+				*pt_entry = hpa | NPT_LEAF;
 			}
-			pd.entries[i] = host_physical((&*pt as *const Table).cast())? | NPT_TABLE;
+			*pd_entry = host_physical((&*pt as *const Table).cast())? | NPT_TABLE;
 			pts.push(pt);
 		}
 
