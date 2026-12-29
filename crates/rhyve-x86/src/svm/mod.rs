@@ -25,7 +25,9 @@ pub use run::GuestRegisters;
 use run::run_svm_vm;
 use vmcb::Vmcb;
 use x86_64::addr::VirtAddr;
+use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::registers::model_specific::Msr;
+use x86_64::registers::rflags::RFlags;
 use x86_64::structures::paging::page::{PageSize, Size4KiB as BasePageSize};
 
 use crate::apic::*;
@@ -305,7 +307,7 @@ impl SvmCpu {
 	/// entry (the processor does not clear it) so a stale event is never replayed.
 	fn inject_pending(&mut self) {
 		let interruptible = self.regs.rflags & (1 << 9) != 0 // RFLAGS.IF
-			&& self.vmcb.read_u64(vmcb::INT_STATE) & 1 == 0; // no interrupt shadow
+			&& self.vmcb.read_u64(vmcb::INT_STATE) & vmcb::INTERRUPT_SHADOW == 0;
 
 		let event = if interruptible && let Some(vector) = self.pending.pop() {
 			// Valid (bit 31) | external-interrupt type (bits 10:8 = 0) | vector.
@@ -317,12 +319,12 @@ impl SvmCpu {
 	}
 }
 
-impl VcpuBackend<GuestRegisters> for SvmCpu {
+impl SvmCpu {
 	/// Executes the vCPU until a `#VMEXIT` occurs.
 	///
 	/// Refreshes the per-core SVM state, mirrors the cached RAX/RIP/RSP/RFLAGS into
 	/// the VMCB, performs the `VMRUN` and decodes the exit reason.
-	fn run(&mut self) -> Result<ExitReason, HypervisorError> {
+	fn enter(&mut self) -> Result<ExitReason, HypervisorError> {
 		// Make sure SVM is enabled and VM_HSAVE_PA points here on this core.
 		self.setup_svm();
 
@@ -363,9 +365,9 @@ impl VcpuBackend<GuestRegisters> for SvmCpu {
 
 		match exitcode {
 			exitcode::INTR => {
-				// A physical interrupt exited the guest; the host already serviced
-				// it (the trampoline's `stgi` delivered it). Resume the guest at the
-				// same RIP — the interrupt was asynchronous, so nothing to advance.
+				// A physical interrupt exited the guest; the host services it as soon
+				// as `run` enables the interrupts again. Resume the guest at the same
+				// RIP — the interrupt was asynchronous, so nothing to advance.
 				Ok(ExitReason::Success)
 			}
 			exitcode::PAUSE => {
@@ -373,12 +375,24 @@ impl VcpuBackend<GuestRegisters> for SvmCpu {
 				Ok(ExitReason::Success)
 			}
 			exitcode::HLT => {
-				// The guest halted waiting for an interrupt. Advance past the HLT
-				// (`F4`, one byte) and resume: the emulated APIC timer is polled and
-				// injected before the next entry, so an idle guest keeps making
-				// progress instead of stalling for want of a timed exit.
+				// HLT is a fixed one-byte instruction (`F4`).
 				self.regs.rip += 1;
-				Ok(ExitReason::Success)
+
+				// The interrupt shadow of a preceding STI ends with the HLT.
+				let state = self.vmcb.read_u64(vmcb::INT_STATE);
+				self.vmcb
+					.write_u64(vmcb::INT_STATE, state & !vmcb::INTERRUPT_SHADOW);
+
+				if self.regs.rflags & RFlags::INTERRUPT_FLAG.bits() == 0 {
+					warn!("Guest halted with disabled interrupts");
+					Ok(ExitReason::Shutdown)
+				} else if self.pending.is_empty() {
+					Ok(ExitReason::Halt {
+						deadline: self.apic_timer.deadline,
+					})
+				} else {
+					Ok(ExitReason::Success)
+				}
 			}
 			exitcode::CPUID => {
 				// Execute CPUID on behalf of the guest and pass the result back.
@@ -453,6 +467,17 @@ impl VcpuBackend<GuestRegisters> for SvmCpu {
 				Err(HypervisorError::UnknownVMExitReason)
 			}
 		}
+	}
+}
+
+impl VcpuBackend<GuestRegisters> for SvmCpu {
+	/// Executes the vCPU until a `#VMEXIT` occurs.
+	///
+	/// An interrupt could switch to another vCPU, which sets its own
+	/// `VM_HSAVE_PA`. Consequently, interrupts are disabled until the exit is
+	/// decoded.
+	fn run(&mut self) -> Result<ExitReason, HypervisorError> {
+		without_interrupts(|| self.enter())
 	}
 
 	fn guest_registers(&self) -> &GuestRegisters {

@@ -100,9 +100,8 @@ run_svm_vm:
     vmrun   rax
     vmsave  rax
 
-    // Restore the host's hidden segment state, then unmask (GIF = 1): a physical
-    // interrupt that exited the guest is now delivered to the host's own ISR,
-    // with the host's FS/GS/TR/... back in place.
+    // Restore the host's hidden segment state, then unmask (GIF = 1). A physical
+    // interrupt that exited the guest stays pending until the caller sets RFLAGS.IF.
     mov     rax, [rsp]           // host_vmcb_pa
     vmload  rax
     stgi
