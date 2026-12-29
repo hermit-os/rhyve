@@ -65,5 +65,5 @@ preemptive = ["hermit/preemptive"]
 # forks (as the axum example of the kernel does) so async networking builds.
 [patch.crates-io]
 mio = { git = "https://github.com/hermit-os/mio.git", branch = "fix/poll-lost-wakeup" }
-socket2 = { git = "https://github.com/hermit-os/socket2.git", branch = "v0.5.x" }
-tokio = { git = "https://github.com/hermit-os/tokio.git", branch = "v/tokio-1.45.0" }
+socket2 = { git = "https://github.com/hermit-os/socket2.git", branch = "v0.6.x" }
+tokio = { git = "https://github.com/hermit-os/tokio.git", branch = "v/tokio-1.55.1" }
