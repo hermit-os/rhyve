@@ -36,6 +36,8 @@ use crate::vm::{VirtualMachine, Vm, VmConfig};
 
 // I/O port base of the guest's emulated serial port.
 const SERIAL_BASE: u16 = 0x800;
+/// Directory of the guest images. The hermit kernel mounts the FAT disk at `/root`.
+const IMAGE_DIR: &str = "/root";
 /// Guest-physical address of the flattened device tree.
 const FDT_OFFSET: u64 = 0x5000;
 /// Initial guest stack pointer (grows down, below the loaded kernel).
@@ -67,12 +69,7 @@ fn load_guest_image(
 	image: &str,
 	guest_slice: &mut [MaybeUninit<u8>],
 ) -> Result<LoadedKernel, HypervisorError> {
-	let meta = std::fs::metadata(image).map_err(|_| HypervisorError::IoError)?;
-	let len = meta.len();
-	let mut file = std::fs::File::open(image).map_err(|_| HypervisorError::IoError)?;
-
-	let mut buffer = vec![0; len.try_into().unwrap()];
-	std::io::Read::read(&mut file, &mut buffer).map_err(|_| HypervisorError::IoError)?;
+	let buffer = std::fs::read(image).map_err(|_| HypervisorError::IoError)?;
 
 	let elf_kernel = KernelObject::parse(&buffer).map_err(|_| HypervisorError::ParseError)?;
 	let kernel_offset = 128 * BasePageSize::SIZE;
@@ -218,7 +215,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 </head>
 <body>
   <h1>rhyve — upload a guest image</h1>
-  <p>Select a file; it is stored in <code>/image/&lt;filename&gt;</code>.</p>
+  <p>Select a file; it is stored on the disk.</p>
   <input type="file" id="file">
   <button id="btn">Upload</button>
   <button id="run" disabled>Run guest</button>
@@ -315,16 +312,16 @@ async fn index() -> axum::response::Html<&'static str> {
 	axum::response::Html(INDEX_HTML)
 }
 
-/// Stores an uploaded file under `/image`.
+/// Stores an uploaded file in [`IMAGE_DIR`].
 ///
 /// Handles `PUT /image/{name}` with the file as the raw request body, writing
-/// it to `/image/{name}`.
+/// it to the disk.
 async fn store_image(
 	axum::extract::Path(name): axum::extract::Path<String>,
 	body: axum::body::Bytes,
 ) -> Result<String, (axum::http::StatusCode, String)> {
 	// The path captures a single segment, but reject anything that could still
-	// escape the /image directory.
+	// escape the image directory.
 	if name.is_empty() || name.contains('/') || name.contains("..") {
 		return Err((
 			axum::http::StatusCode::BAD_REQUEST,
@@ -332,17 +329,20 @@ async fn store_image(
 		));
 	}
 
-	if let Err(e) = create_dir("/image").await
+	if let Err(e) = create_dir(IMAGE_DIR).await
 		&& e.kind() != tokio::io::ErrorKind::AlreadyExists
 	{
 		return Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
 	}
 
-	let path = format!("/image/{name}");
+	let path = format!("{IMAGE_DIR}/{name}");
 	let mut file = File::create(&path)
 		.await
 		.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 	file.write_all(&body)
+		.await
+		.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+	file.sync_all()
 		.await
 		.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -367,7 +367,7 @@ struct RunParams {
 /// Runs the hypervisor on a previously uploaded image, streaming the guest's
 /// serial output back as it is produced.
 ///
-/// Handles `POST /run/{name}`, booting `/image/{name}` as the guest. The run is
+/// Handles `POST /run/{name}`, booting the stored image as the guest. The run is
 /// blocking and loops until the guest shuts down, so it runs on a blocking task;
 /// its serial output is fed through an unbounded channel and returned as a chunked
 /// response body. With a preemptive host scheduler the runtime thread is preempted
@@ -402,7 +402,7 @@ async fn run_guest(
 	let stream = UnboundedReceiverStream::new(rx).map(Ok::<Vec<u8>, std::io::Error>);
 	let body = axum::body::Body::from_stream(stream);
 
-	let path = format!("/image/{name}");
+	let path = format!("{IMAGE_DIR}/{name}");
 	tokio::task::spawn_blocking(move || {
 		if let Err(e) = init_hypervisor(&path, guest_size, tx.clone()) {
 			let _ = tx.send(format!("\n[run failed: {e:?}]\n").into_bytes());
