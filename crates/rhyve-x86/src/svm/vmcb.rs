@@ -32,6 +32,8 @@ const GUEST_ASID: usize = 0x058;
 /// Guest interrupt-state field; bit 0 is the interrupt shadow (set after `STI` /
 /// `MOV SS`, when an interrupt may not yet be delivered).
 pub const INT_STATE: usize = 0x068;
+/// Interrupt-shadow bit of [`INT_STATE`].
+pub const INTERRUPT_SHADOW: u64 = 1 << 0;
 /// `#VMEXIT` reason.
 pub const EXITCODE: usize = 0x070;
 /// `#VMEXIT` information field 1.
@@ -175,10 +177,8 @@ impl Vmcb {
 	pub fn setup_control(&mut self, ncr3: u64, iopm_pa: u64, msrpm_pa: u64) {
 		// Intercept the instructions the backend emulates on the host's behalf,
 		// plus physical interrupts so the host stays responsive while the guest
-		// runs (see `INTERCEPT_INTR`). HLT is intercepted so an idle guest hands
-		// control back to the backend, which polls the emulated APIC-timer deadline
-		// there — AMD-V has no VMX-preemption-timer equivalent to raise a timed
-		// exit on its own.
+		// runs (see `INTERCEPT_INTR`). HLT is intercepted so an idle guest does not
+		// occupy the core.
 		self.write_u32(
 			INTERCEPT_INSTR1,
 			INTERCEPT_INTR
