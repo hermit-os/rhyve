@@ -1,5 +1,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::arch::x86_64::_rdtsc;
+use core::time::Duration;
 
 use hermit_sync::SpinMutex;
 use rhyve_core::*;
@@ -226,6 +228,10 @@ impl VCpu for Cpu {
 						let _ = self.uart.lock().write(offset, rax as u8);
 					}
 				}
+				ExitReason::Halt { deadline } => {
+					halt(deadline);
+					continue;
+				}
 				ExitReason::Shutdown => {
 					return Ok(());
 				}
@@ -235,6 +241,19 @@ impl VCpu for Cpu {
 			std::thread::yield_now();
 		}
 	}
+}
+
+/// Blocks the thread of a halted vCPU until the TSC reaches `deadline` or the
+/// thread is unparked.
+fn halt(deadline: Option<u64>) {
+	let Some(deadline) = deadline else {
+		std::thread::park();
+		return;
+	};
+
+	let ticks = deadline.saturating_sub(unsafe { _rdtsc() });
+	let ticks_per_us = u64::from(crate::sys_get_processor_frequency());
+	std::thread::park_timeout(Duration::from_micros(ticks.div_ceil(ticks_per_us)));
 }
 
 #[allow(dead_code)]

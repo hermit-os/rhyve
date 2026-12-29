@@ -6,7 +6,7 @@ mod vmxon;
 
 use alloc::boxed::Box;
 use core::arch::asm;
-use core::arch::x86_64::{__cpuid_count, _rdtsc};
+use core::arch::x86_64::_rdtsc;
 use core::mem::MaybeUninit;
 
 pub use ept::{Ept, NestedPaging, Page};
@@ -15,6 +15,7 @@ use rhyve_core::{ExitReason, VcpuBackend};
 pub use run::GuestRegisters;
 pub use vmerror::VmxBasicExitReason;
 use x86_64::addr::VirtAddr;
+use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 use x86_64::registers::model_specific::Msr;
 use x86_64::registers::rflags::{self, RFlags};
@@ -81,9 +82,8 @@ pub struct VmxCpu {
 	/// Emulated local-APIC timer state.
 	apic_timer: ApicTimer,
 
-	/// Interrupt vector waiting to be injected into the guest (e.g. an expired
-	/// timer), if the guest could not accept it at the time it became pending.
-	pending_vector: Option<u8>,
+	/// Interrupt vectors waiting to be injected into the guest.
+	pending: PendingVectors,
 
 	/// Right-shift applied to the TSC to obtain the VMX-preemption timer's tick
 	/// rate (`IA32_VMX_MISC[4:0]`).
@@ -296,26 +296,22 @@ impl VmxCpu {
 	/// directly if the guest can accept an interrupt now; otherwise requests an
 	/// interrupt-window exit so the attempt is retried once it unblocks.
 	fn inject_pending(&mut self) -> Result<(), HypervisorError> {
-		let Some(vector) = self.pending_vector else {
+		if self.pending.is_empty() {
 			return Ok(());
-		};
+		}
 
 		let rflags = self.vmcs_region.read(guest::RFLAGS)?;
 		let interruptibility = self.vmcs_region.read(guest::INTERRUPTIBILITY_STATE)?;
 		let interruptible = rflags & (1 << 9) != 0 // RFLAGS.IF
 			&& interruptibility & 0b11 == 0; // not blocked by STI / MOV SS
 
-		if interruptible {
+		if interruptible && let Some(vector) = self.pending.pop() {
 			// Valid (bit 31) | external-interrupt type (bits 10:8 = 0) | vector.
 			let info = (1u64 << 31) | u64::from(vector);
 			self.vmcs_region
 				.write(control::VMENTRY_INTERRUPTION_INFO_FIELD, info)?;
-			self.pending_vector = None;
-			self.set_interrupt_window(false)?;
-		} else {
-			self.set_interrupt_window(true)?;
 		}
-		Ok(())
+		self.set_interrupt_window(!self.pending.is_empty())
 	}
 
 	/// Enables or disables interrupt-window exiting in the primary controls.
@@ -370,14 +366,14 @@ impl VmxCpu {
 			entry_point,
 			guest_rsp,
 			apic_timer: ApicTimer::default(),
-			pending_vector: None,
+			pending: PendingVectors::default(),
 			preempt_scale,
 			guest_fpu: Box::new(FpuState::init_guest()),
 			host_fpu: Box::new(FpuState::scratch()),
 		};
 
 		cpu.vmcs_region.init();
-		cpu.setup_vmcs(eptp, apic_access_hpa)?;
+		without_interrupts(|| cpu.setup_vmcs(eptp, apic_access_hpa))?;
 
 		Ok(cpu)
 	}
@@ -397,13 +393,13 @@ impl Drop for VmxCpu {
 	}
 }
 
-impl VcpuBackend<GuestRegisters> for VmxCpu {
+impl VmxCpu {
 	/// Executes the vCPU until a VM-exit occurs.
 	///
 	/// Loads this vCPU's VMCS, restores the guest registers and performs a
 	/// VMLAUNCH/VMRESUME. On VM-exit the guest register state is captured and the
 	/// exit reason is decoded.
-	fn run(&mut self) -> Result<ExitReason, HypervisorError> {
+	fn enter(&mut self) -> Result<ExitReason, HypervisorError> {
 		// Make sure this vCPU's VMCS is the current one on this core.
 		self.activate()?;
 
@@ -414,6 +410,11 @@ impl VcpuBackend<GuestRegisters> for VmxCpu {
 		// Emulated local-APIC timer: deliver an expired timer interrupt if one is
 		// pending and the guest can take it, then arm the preemption timer for the
 		// time remaining until the next deadline.
+		if self.apic_timer.is_due()
+			&& let Some(vector) = self.apic_timer.expire()
+		{
+			self.pending.insert(vector);
+		}
 		self.inject_pending()?;
 		self.arm_preemption_timer()?;
 
@@ -498,12 +499,10 @@ impl VcpuBackend<GuestRegisters> for VmxCpu {
 			}
 			VmxBasicExitReason::Cpuid => {
 				// Execute CPUID on behalf of the guest and pass the result back.
-				// `eax` selects the leaf, `ecx` the sub-leaf. (A real hypervisor
-				// would sanitize the result here, e.g. hide VMX and advertise its
-				// own presence; for now the host values are forwarded verbatim.)
+				// `eax` selects the leaf, `ecx` the sub-leaf.
 				let leaf = self.regs.rax as u32;
 				let subleaf = self.regs.rcx as u32;
-				let result = __cpuid_count(leaf, subleaf);
+				let result = crate::guest_cpuid(leaf, subleaf);
 
 				// Writing the 32-bit halves zero-extends into the 64-bit registers,
 				// matching CPUID's behaviour in 64-bit mode.
@@ -543,18 +542,36 @@ impl VcpuBackend<GuestRegisters> for VmxCpu {
 				Ok(ExitReason::IoInstruction(q))
 			}
 			VmxBasicExitReason::VmxPreemptionTimerExpired => {
-				// The emulated local-APIC timer deadline elapsed. Make its vector
-				// pending (injected on the next entry, once the guest is
-				// interruptible) and re-arm a periodic timer for the next period.
-				if let Some(deadline) = self.apic_timer.deadline.take() {
-					if !self.apic_timer.masked {
-						self.pending_vector = Some(self.apic_timer.vector);
-					}
-					if let Some(period) = self.apic_timer.period {
-						self.apic_timer.deadline = Some(deadline.saturating_add(period));
-					}
+				// The emulated local-APIC timer deadline elapsed. Its vector is
+				// injected on the next entry, once the guest is interruptible.
+				if let Some(vector) = self.apic_timer.expire() {
+					self.pending.insert(vector);
 				}
 				Ok(ExitReason::Success)
+			}
+			VmxBasicExitReason::Hlt => {
+				const BLOCKING_BY_STI_OR_MOV_SS: u64 = 0b11;
+
+				let len = self.vmcs_region.read(ro::VMEXIT_INSTRUCTION_LEN)?;
+				self.regs.rip += len;
+
+				// The interrupt shadow of a preceding STI ends with the HLT.
+				let state = self.vmcs_region.read(guest::INTERRUPTIBILITY_STATE)?;
+				self.vmcs_region.write(
+					guest::INTERRUPTIBILITY_STATE,
+					state & !BLOCKING_BY_STI_OR_MOV_SS,
+				)?;
+
+				if self.regs.rflags & RFlags::INTERRUPT_FLAG.bits() == 0 {
+					warn!("Guest halted with disabled interrupts");
+					Ok(ExitReason::Shutdown)
+				} else if self.pending.is_empty() {
+					Ok(ExitReason::Halt {
+						deadline: self.apic_timer.deadline,
+					})
+				} else {
+					Ok(ExitReason::Success)
+				}
 			}
 			VmxBasicExitReason::InterruptWindow => {
 				// The guest just became interruptible; a pending vector is injected
@@ -570,6 +587,16 @@ impl VcpuBackend<GuestRegisters> for VmxCpu {
 				Err(HypervisorError::UnknownVMExitReason)
 			}
 		}
+	}
+}
+
+impl VcpuBackend<GuestRegisters> for VmxCpu {
+	/// Executes the vCPU until a VM-exit occurs.
+	///
+	/// An interrupt could switch to another vCPU, which loads its own VMCS.
+	/// Consequently, interrupts are disabled while this VMCS is in use.
+	fn run(&mut self) -> Result<ExitReason, HypervisorError> {
+		without_interrupts(|| self.enter())
 	}
 
 	fn guest_registers(&self) -> &GuestRegisters {

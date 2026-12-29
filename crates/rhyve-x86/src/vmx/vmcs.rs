@@ -818,11 +818,13 @@ impl Vmcs {
 				.bits() as u64,
 		);
 		// Activate the secondary controls so EPT can be enabled, and make all I/O
-		// instructions cause a VM-exit so the guest's port I/O can be emulated.
+		// instructions cause a VM-exit so the guest's port I/O can be emulated. HLT
+		// exits as well, so that an idle guest does not occupy the core.
 		let procbased = adjust_control(
 			VmxControl::ProcessorBased,
 			(PrimaryControls::SECONDARY_CONTROLS
 				| PrimaryControls::UNCOND_IO_EXITING
+				| PrimaryControls::HLT_EXITING
 				| PrimaryControls::USE_TPR_SHADOW)
 				.bits() as u64,
 		);

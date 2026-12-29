@@ -15,6 +15,7 @@ pub(crate) mod fpu;
 pub mod svm;
 pub mod vmx;
 
+use core::arch::x86_64::{__cpuid_count, CpuidResult};
 use core::mem::MaybeUninit;
 
 use raw_cpuid::CpuId;
@@ -58,6 +59,22 @@ const PG_HUGE: u64 = 1 << 7;
 /// registered with [`rhyve_core::set_host_memory`].
 pub(crate) fn virtual_to_physical(vaddr: VirtAddr) -> Option<PhysAddr> {
 	rhyve_core::virtual_to_physical(vaddr.as_u64()).map(PhysAddr::new)
+}
+
+/// Executes CPUID on behalf of the guest.
+///
+/// The host values are forwarded, except for MONITOR/MWAIT: the guest has to
+/// wait with HLT, which returns control to the hypervisor.
+pub(crate) fn guest_cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
+	const FEATURE_INFO: u32 = 1;
+	const ECX_MONITOR: u32 = 1 << 3;
+
+	let mut result = __cpuid_count(leaf, subleaf);
+	if leaf == FEATURE_INFO {
+		result.ecx &= !ECX_MONITOR;
+	}
+
+	result
 }
 
 /// HypervisorExtension indicates the support of hardware
