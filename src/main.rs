@@ -21,7 +21,7 @@ use hermit_entry::elf::{KernelObject, LoadedKernel};
 use rhyve_core::error::HypervisorError;
 use rhyve_x86::*;
 use time::OffsetDateTime;
-use tokio::fs::{File, create_dir};
+use tokio::fs::{File, create_dir, remove_file};
 use tokio::io::AsyncWriteExt;
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr3;
@@ -178,17 +178,22 @@ fn init_hypervisor(
 	result
 }
 
-/// Upload page served at `GET /`: pick a file and `PUT` it to
-/// `/image/<filename>` (the file's own name) via `fetch`.
+/// Page served at `GET /`: upload images, select one of the stored images and
+/// run or delete it.
 const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>rhyve — upload a guest image</title>
+  <title>rhyve — guest images</title>
   <style>
     body { font-family: sans-serif; max-width: 50rem; margin: 3rem auto; }
     #result { white-space: pre-wrap; margin-top: 1rem; }
-    #memrow { margin-top: 1rem; }
+    #memrow { margin: 1rem 0; }
+    #images { width: 100%; border-collapse: collapse; margin-bottom: 1rem; }
+    #images th, #images td { padding: 0.4rem 0.5rem; border-bottom: 1px solid #ddd; text-align: left; }
+    #images th:last-child, #images td:last-child { text-align: right; }
+    #images label { display: block; cursor: pointer; overflow-wrap: anywhere; }
+    #images tr:has(input:checked) { background: #e8f0fe; }
     #output {
       margin-top: 1rem;
       height: 24rem;
@@ -214,16 +219,23 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <h1>rhyve — upload a guest image</h1>
+  <h1>rhyve — guest images</h1>
+  <h2>Upload</h2>
   <p>Select a file; it is stored on the disk.</p>
   <input type="file" id="file">
   <button id="btn">Upload</button>
-  <button id="run" disabled>Run guest</button>
+  <h2>Stored images</h2>
+  <table id="images">
+    <thead><tr><th>Name</th><th>Size</th></tr></thead>
+    <tbody id="imagelist"></tbody>
+  </table>
   <div id="memrow">
     <label id="memlabel">RAM (MiB):
       <input type="number" id="mem" min="128" step="128" value="512">
     </label>
   </div>
+  <button id="run" disabled>Run guest</button>
+  <button id="delete" disabled>Delete</button>
   <div id="result"></div>
   <div id="toolbar" hidden>
     <button id="clear">Clear</button>
@@ -237,7 +249,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     const toolbar = document.getElementById('toolbar');
     const bytesEl = document.getElementById('bytes');
     const runBtn = document.getElementById('run');
-    let lastName = null;
+    const deleteBtn = document.getElementById('delete');
+    const imageList = document.getElementById('imagelist');
+    let selected = null;
     let bytes = 0;
     const setBytes = (n) => { bytes = n; bytesEl.textContent = bytes.toLocaleString() + ' bytes'; };
     document.getElementById('clear').onclick = () => { output.textContent = ''; setBytes(0); };
@@ -255,6 +269,58 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     };
     memInput.onchange = memMiB;
 
+    const select = (name) => {
+      selected = name;
+      runBtn.disabled = deleteBtn.disabled = name === null;
+    };
+
+    const formatSize = (n) => n < 1024 * 1024
+      ? (n / 1024).toFixed(1) + ' KiB'
+      : (n / (1024 * 1024)).toFixed(1) + ' MiB';
+
+    // Reload the list and select `name`, if it exists.
+    const refresh = async (name) => {
+      try {
+        const resp = await fetch('/image');
+        if (!resp.ok) throw await resp.text();
+        const images = await resp.json();
+        select(images.some((image) => image.name === name) ? name : null);
+        imageList.replaceChildren(...images.map((image) => {
+          const radio = document.createElement('input');
+          radio.type = 'radio';
+          radio.name = 'image';
+          radio.checked = image.name === selected;
+          radio.onchange = () => select(image.name);
+          const label = document.createElement('label');
+          label.append(radio, ' ' + image.name);
+          const row = document.createElement('tr');
+          row.insertCell().append(label);
+          row.insertCell().textContent = formatSize(image.size);
+          return row;
+        }));
+        if (!images.length) {
+          const cell = imageList.insertRow().insertCell();
+          cell.colSpan = 2;
+          cell.textContent = 'No images stored.';
+        }
+      } catch (e) {
+        result.textContent = 'Error: ' + e;
+      }
+    };
+    refresh(null);
+
+    deleteBtn.onclick = async () => {
+      const name = selected;
+      if (name === null || !confirm(`Delete ${name}?`)) return;
+      try {
+        const resp = await fetch('/image/' + encodeURIComponent(name), { method: 'DELETE' });
+        result.textContent = (resp.ok ? '' : 'Error: ') + await resp.text();
+      } catch (e) {
+        result.textContent = 'Error: ' + e;
+      }
+      await refresh(selected);
+    };
+
     document.getElementById('btn').onclick = async () => {
       const input = document.getElementById('file');
       if (!input.files.length) { result.textContent = 'Please select a file.'; return; }
@@ -266,22 +332,22 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           body: file,
         });
         result.textContent = (resp.ok ? '' : 'Error: ') + await resp.text();
-        if (resp.ok) { lastName = file.name; runBtn.disabled = false; }
+        await refresh(resp.ok ? file.name : selected);
       } catch (e) {
         result.textContent = 'Error: ' + e;
       }
     };
 
     runBtn.onclick = async () => {
-      if (!lastName) return;
-      result.textContent = `Running ${lastName}…`;
+      if (selected === null) return;
+      result.textContent = `Running ${selected}…`;
       output.hidden = false;
       toolbar.hidden = false;
       output.textContent = '';
       setBytes(0);
       try {
         const resp = await fetch(
-          '/run/' + encodeURIComponent(lastName) + '?mem_mib=' + memMiB(),
+          '/run/' + encodeURIComponent(selected) + '?mem_mib=' + memMiB(),
           { method: 'POST' });
         if (!resp.ok) { result.textContent = 'Error: ' + await resp.text(); return; }
         result.textContent = '';
@@ -307,9 +373,93 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 </html>
 "#;
 
-/// Serves the upload page.
+type HttpError = (axum::http::StatusCode, String);
+
+fn internal_error(e: impl ToString) -> HttpError {
+	(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+/// Returns the path of the image `name` and rejects names, which could escape
+/// [`IMAGE_DIR`].
+fn image_path(name: &str) -> Result<String, HttpError> {
+	if name.is_empty() || name.contains('/') || name.contains("..") {
+		return Err((
+			axum::http::StatusCode::BAD_REQUEST,
+			"invalid file name\n".into(),
+		));
+	}
+
+	Ok(format!("{IMAGE_DIR}/{name}"))
+}
+
+/// Serves the web page.
 async fn index() -> axum::response::Html<&'static str> {
 	axum::response::Html(INDEX_HTML)
+}
+
+#[derive(serde::Serialize)]
+struct Image {
+	name: String,
+	/// Size in bytes.
+	size: u64,
+}
+
+fn read_images() -> std::io::Result<Vec<Image>> {
+	let entries = match std::fs::read_dir(IMAGE_DIR) {
+		Ok(entries) => entries,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+		Err(e) => return Err(e),
+	};
+
+	let mut images = Vec::new();
+	for entry in entries {
+		let entry = entry?;
+		let metadata = std::fs::metadata(entry.path())?;
+		if metadata.is_file() {
+			images.push(Image {
+				name: entry.file_name().to_string_lossy().into_owned(),
+				size: metadata.len(),
+			});
+		}
+	}
+	images.sort_by(|a, b| a.name.cmp(&b.name));
+
+	Ok(images)
+}
+
+/// Handles `GET /image` and lists the stored images.
+async fn list_images() -> Result<axum::Json<Vec<Image>>, HttpError> {
+	tokio::task::spawn_blocking(read_images)
+		.await
+		.map_err(internal_error)?
+		.map(axum::Json)
+		.map_err(internal_error)
+}
+
+/// Handles `DELETE /image/{name}` and removes the image from the disk.
+async fn delete_image(
+	axum::extract::Path(name): axum::extract::Path<String>,
+) -> Result<String, HttpError> {
+	let path = image_path(&name)?;
+
+	remove_file(&path).await.map_err(|e| {
+		if e.kind() == tokio::io::ErrorKind::NotFound {
+			(
+				axum::http::StatusCode::NOT_FOUND,
+				format!("{name} not found\n"),
+			)
+		} else {
+			internal_error(e)
+		}
+	})?;
+	File::open(IMAGE_DIR)
+		.await
+		.map_err(internal_error)?
+		.sync_all()
+		.await
+		.map_err(internal_error)?;
+
+	Ok(format!("deleted {path}\n"))
 }
 
 /// Stores an uploaded file in [`IMAGE_DIR`].
@@ -319,32 +469,18 @@ async fn index() -> axum::response::Html<&'static str> {
 async fn store_image(
 	axum::extract::Path(name): axum::extract::Path<String>,
 	body: axum::body::Bytes,
-) -> Result<String, (axum::http::StatusCode, String)> {
-	// The path captures a single segment, but reject anything that could still
-	// escape the image directory.
-	if name.is_empty() || name.contains('/') || name.contains("..") {
-		return Err((
-			axum::http::StatusCode::BAD_REQUEST,
-			"invalid file name\n".into(),
-		));
-	}
+) -> Result<String, HttpError> {
+	let path = image_path(&name)?;
 
 	if let Err(e) = create_dir(IMAGE_DIR).await
 		&& e.kind() != tokio::io::ErrorKind::AlreadyExists
 	{
-		return Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+		return Err(internal_error(e));
 	}
 
-	let path = format!("{IMAGE_DIR}/{name}");
-	let mut file = File::create(&path)
-		.await
-		.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-	file.write_all(&body)
-		.await
-		.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-	file.sync_all()
-		.await
-		.map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+	let mut file = File::create(&path).await.map_err(internal_error)?;
+	file.write_all(&body).await.map_err(internal_error)?;
+	file.sync_all().await.map_err(internal_error)?;
 
 	let msg = format!("stored {} bytes at {path}\n", body.len());
 	Ok(msg)
@@ -379,16 +515,11 @@ struct RunParams {
 async fn run_guest(
 	axum::extract::Path(name): axum::extract::Path<String>,
 	axum::extract::Query(params): axum::extract::Query<RunParams>,
-) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
+) -> Result<axum::response::Response, HttpError> {
 	use tokio_stream::StreamExt;
 	use tokio_stream::wrappers::UnboundedReceiverStream;
 
-	if name.is_empty() || name.contains('/') || name.contains("..") {
-		return Err((
-			axum::http::StatusCode::BAD_REQUEST,
-			"invalid file name\n".into(),
-		));
-	}
+	let path = image_path(&name)?;
 
 	// Clamp to the minimum and round up to a large-page (2 MiB) boundary so the
 	// guest's page tables map whole large pages.
@@ -402,7 +533,6 @@ async fn run_guest(
 	let stream = UnboundedReceiverStream::new(rx).map(Ok::<Vec<u8>, std::io::Error>);
 	let body = axum::body::Body::from_stream(stream);
 
-	let path = format!("{IMAGE_DIR}/{name}");
 	tokio::task::spawn_blocking(move || {
 		if let Err(e) = init_hypervisor(&path, guest_size, tx.clone()) {
 			let _ = tx.send(format!("\n[run failed: {e:?}]\n").into_bytes());
@@ -435,11 +565,13 @@ async fn main() {
 	// Provide the host's virtual-to-physical translation to the backend.
 	rhyve_core::set_host_memory(&HOST_MEMORY);
 
-	// Web service: an upload page at `/`, `PUT /image/{name}` to store an image
-	// and `POST /run/{name}` to boot it as the guest.
 	let app = axum::Router::new()
 		.route("/", axum::routing::get(index))
-		.route("/image/{name}", axum::routing::put(store_image))
+		.route("/image", axum::routing::get(list_images))
+		.route(
+			"/image/{name}",
+			axum::routing::put(store_image).delete(delete_image),
+		)
 		.route("/run/{name}", axum::routing::post(run_guest))
 		.layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024));
 
