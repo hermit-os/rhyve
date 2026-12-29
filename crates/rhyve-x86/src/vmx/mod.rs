@@ -45,24 +45,20 @@ pub const IA32_VMX_CR4_FIXED1: u32 = 0x489;
 /// Miscellaneous VMX capabilities. Bits 4:0 hold the rate (as a right-shift of
 /// the TSC) at which the VMX-preemption timer counts down.
 const IA32_VMX_MISC: u32 = 0x485;
+/// EPT and VPID capabilities. Bit 25 reports support for single-context INVEPT.
+const IA32_VMX_EPT_VPID_CAP: u32 = 0x48c;
 
 /// The Intel VT-x backend of a single virtual CPU.
 ///
-/// Holds the per-CPU VMX state: the VMXON region (enabling VMX operation on the
-/// physical core the vCPU runs on), the VMCS, the cached guest registers and the
+/// Holds the per-CPU VMX state: the VMCS, the cached guest registers and the
 /// launch state. The Extended Page Tables are *not* owned here — they belong to
 /// the virtual machine and are shared between all of its vCPUs, which only need
 /// the EPT pointer (a physical address) passed at construction.
 pub struct VmxCpu {
-	/// The VMXON (Virtual Machine Extensions On) region.
-	/// - Aligned to 4096 bytes (0x1000)
-	/// - Boxed so the region keeps a stable physical address: a VMXON/VMCS region
-	///   is bound to the address it was activated at and must never be moved.
-	vmxon_region: Box<Vmxon>,
-
 	/// The VMCS (Virtual Machine Control Structure) for this vCPU.
 	/// - Aligned to 4096 bytes (0x1000)
-	/// - Boxed for the same reason as [`Self::vmxon_region`].
+	/// - Boxed so the region keeps a stable physical address: a VMCS is bound to
+	///   the address it was activated at and must never be moved.
 	vmcs_region: Box<Vmcs>,
 
 	/// Per-vCPU virtual-APIC page holding the virtualized local-APIC register
@@ -100,16 +96,8 @@ pub struct VmxCpu {
 }
 
 impl VmxCpu {
-	/// Initializes the VMXON and VMCS regions with their revision identifiers.
-	fn init(&mut self) -> Result<(), HypervisorError> {
-		self.vmxon_region.init();
-		self.vmcs_region.init();
-
-		Ok(())
-	}
-
 	#[inline(always)]
-	fn vmx_capture_status(&self) -> Result<(), HypervisorError> {
+	fn vmx_capture_status() -> Result<(), HypervisorError> {
 		let flags = rflags::read();
 		if flags.contains(RFlags::ZERO_FLAG) || flags.contains(RFlags::CARRY_FLAG) {
 			Err(HypervisorError::VMCLEARFailed)
@@ -120,24 +108,16 @@ impl VmxCpu {
 
 	/// Enables VMX operation on the current physical core and executes VMXON.
 	///
-	/// VMXON is a *per physical core* operation: once a core is in VMX root
-	/// operation, executing VMXON again on it fails with VM-instruction error 15
-	/// ("VMXON in VMX root operation"). Because hermit does not expose a core id
-	/// on x86-64 (only on riscv64), this is performed lazily in each vCPU thread
-	/// and such a repeated-VMXON failure is treated as success — the core is
-	/// already enabled. A proper per-core guard is future work and is tied to
-	/// pinning vCPU threads to cores.
-	fn setup_vmxon(&self) -> Result<(), HypervisorError> {
+	/// VMXON is a *per physical core* operation, so this does nothing if CR4.VMXE
+	/// shows that the core is already in VMX operation. The core never leaves it
+	/// and keeps using the VMXON region, which is therefore leaked.
+	fn setup_vmxon() -> Result<(), HypervisorError> {
 		const IA32_FEATURE_CONTROL: u32 = 0x3a;
 		const VMX_LOCK_BIT: u64 = 1 << 0;
 		const VMXON_OUTSIDE_SMX: u64 = 1 << 2;
-		/// VM-instruction error: "VMXON executed in VMX root operation".
-		const VMXON_IN_ROOT: u64 = 15;
 
-		unsafe {
-			Cr4::update(|flags| {
-				flags.insert(Cr4Flags::VIRTUAL_MACHINE_EXTENSIONS);
-			});
+		if Cr4::read().contains(Cr4Flags::VIRTUAL_MACHINE_EXTENSIONS) {
+			return Ok(());
 		}
 
 		let mut feature_control_register = Msr::new(IA32_FEATURE_CONTROL);
@@ -164,32 +144,50 @@ impl VmxCpu {
 
 		unsafe {
 			Cr4::update(|flags| {
+				flags.insert(Cr4Flags::VIRTUAL_MACHINE_EXTENSIONS);
 				flags.insert(Cr4Flags::from_bits(ia32_vmx_cr4_fixed0).unwrap());
 				flags.intersects(Cr4Flags::from_bits_retain(ia32_vmx_cr4_fixed1));
 			});
 		}
 
-		let vmxon_addr = virtual_to_physical(VirtAddr::from_ptr(
-			self.vmxon_region.as_ref() as *const Vmxon
-		))
-		.unwrap()
-		.as_u64();
+		let mut vmxon_region: Box<Vmxon> = Box::new(unsafe { MaybeUninit::zeroed().assume_init() });
+		vmxon_region.init();
+		let vmxon_addr =
+			virtual_to_physical(VirtAddr::from_ptr(vmxon_region.as_ref() as *const Vmxon))
+				.unwrap()
+				.as_u64();
 		unsafe {
 			asm!("vmxon [{0}]", in(reg) &vmxon_addr);
 		}
 
-		if self.vmx_capture_status().is_err() {
-			// The core may already be in VMX root operation (another vCPU enabled
-			// it). If a previous vCPU's VMCS is still current we can confirm this
-			// via the VM-instruction error; otherwise report the failure.
-			if matches!(self.vmcs_region.instruction_error(), Ok(VMXON_IN_ROOT)) {
-				debug!("VMX is already enabled on this core");
-			} else {
-				return Err(HypervisorError::VMCLEARFailed);
+		if let Err(err) = Self::vmx_capture_status() {
+			unsafe {
+				Cr4::update(|flags| flags.remove(Cr4Flags::VIRTUAL_MACHINE_EXTENSIONS));
 			}
+			return Err(err);
 		}
+		Box::leak(vmxon_region);
 
 		Ok(())
+	}
+
+	/// Drops translations cached for `eptp`, which may stem from a previous VM
+	/// whose page tables were located at the same address.
+	fn invalidate_ept(eptp: u64) -> Result<(), HypervisorError> {
+		const SINGLE_CONTEXT: u64 = 1;
+		const ALL_CONTEXTS: u64 = 2;
+
+		let capabilities = unsafe { Msr::new(IA32_VMX_EPT_VPID_CAP).read() };
+		let invept_type = if capabilities & (1 << 25) != 0 {
+			SINGLE_CONTEXT
+		} else {
+			ALL_CONTEXTS
+		};
+		let descriptor = [eptp, 0];
+		unsafe {
+			asm!("invept {0}, [{1}]", in(reg) invept_type, in(reg) &descriptor);
+		}
+		Self::vmx_capture_status()
 	}
 
 	/// Clears and loads the VMCS, then configures its control, host and guest
@@ -204,13 +202,15 @@ impl VmxCpu {
 		unsafe {
 			asm!("vmclear [{0}]", in(reg) &vmcs_addr);
 		}
-		self.vmx_capture_status()?;
+		Self::vmx_capture_status()?;
+
+		Self::invalidate_ept(eptp)?;
 
 		// Load current VMCS pointer.
 		unsafe {
 			asm!("vmptrld [{0}]", in(reg) &vmcs_addr);
 		}
-		self.vmx_capture_status()?;
+		Self::vmx_capture_status()?;
 
 		let virtual_apic_hpa = self.virtual_apic_page.host_physical()?;
 		self.vmcs_region.setup_controls(eptp)?;
@@ -233,7 +233,7 @@ impl VmxCpu {
 		unsafe {
 			asm!("vmptrld [{0}]", in(reg) &vmcs_addr);
 		}
-		self.vmx_capture_status()
+		Self::vmx_capture_status()
 	}
 
 	/// Records a guest write to a local-APIC timer MSR, updating the emulated
@@ -359,9 +359,11 @@ impl VmxCpu {
 		// value in IA32_VMX_MISC[4:0]; cache it for arming the timer.
 		let preempt_scale = (unsafe { Msr::new(IA32_VMX_MISC).read() } & 0x1f) as u8;
 
+		// Dropping a `VmxCpu` executes VMCLEAR, which requires VMX operation.
+		Self::setup_vmxon()?;
+
 		let mut cpu: VmxCpu = Self {
 			vmcs_region: Box::new(unsafe { MaybeUninit::zeroed().assume_init() }),
-			vmxon_region: Box::new(unsafe { MaybeUninit::zeroed().assume_init() }),
 			virtual_apic_page: Page::zeroed()?,
 			regs,
 			launched: false,
@@ -374,12 +376,24 @@ impl VmxCpu {
 			host_fpu: Box::new(FpuState::scratch()),
 		};
 
-		cpu.init()?;
-		// Enable VMX on this core and configure the VMCS.
-		cpu.setup_vmxon()?;
+		cpu.vmcs_region.init();
 		cpu.setup_vmcs(eptp, apic_access_hpa)?;
 
 		Ok(cpu)
+	}
+}
+
+impl Drop for VmxCpu {
+	/// Detaches the VMCS from the core. The processor may otherwise still write
+	/// to the region after its memory has been freed.
+	fn drop(&mut self) {
+		if let Some(vmcs_addr) =
+			virtual_to_physical(VirtAddr::from_ptr(self.vmcs_region.as_ref() as *const Vmcs))
+		{
+			unsafe {
+				asm!("vmclear [{0}]", in(reg) &vmcs_addr.as_u64());
+			}
+		}
 	}
 }
 
