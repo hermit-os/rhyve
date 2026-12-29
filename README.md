@@ -60,10 +60,11 @@ The QEMU runner forwards host port **9975** to the service.
 
 ### In the browser
 
-Open <http://localhost:9975/>, choose a guest image, click **Upload**, then
-**Run guest**. The guest's serial output streams into a scrollable box as it
-runs; a small toolbar provides a *Clear* button, a live byte counter and a
-*Wrap lines* toggle.
+Open <http://localhost:9975/>, choose a guest image and click **Upload**. The
+page lists all images stored on the disk; select one and click **Run guest** to
+boot it or **Delete** to remove it. The guest's serial output streams into a
+scrollable box as it runs; a small toolbar provides a *Clear* button, a live byte
+counter and a *Wrap lines* toggle.
 
 ### From the command line
 
@@ -71,16 +72,24 @@ runs; a small toolbar provides a *Clear* button, a live byte counter and a
 # upload a guest image, stored as "hello"
 curl --upload-file data/x86_64/hello_world http://localhost:9975/image/hello
 
+# list the stored images
+curl http://localhost:9975/image
+
 # run it and stream the output (-N disables curl's buffering)
 curl -N -X POST http://localhost:9975/run/hello
+
+# delete it
+curl -X DELETE http://localhost:9975/image/hello
 ```
 
 ### HTTP API
 
 | Method & path        | Description                                                                                      |
 |----------------------|--------------------------------------------------------------------------------------------------|
-| `GET  /`             | The upload page.                                                                                 |
+| `GET  /`             | The web page to upload, select, run and delete images.                                           |
+| `GET  /image`        | List the stored images as JSON (`name` and `size` in bytes).                                     |
 | `PUT  /image/{name}` | Store the request body as `{name}` on the disk.                                                       |
+| `DELETE /image/{name}` | Delete `{name}` from the disk.                                                                 |
 | `POST /run/{name}`   | Boot the stored image `{name}` as the guest; the response body streams its serial output and ends when the guest shuts down. |
 
 Each run gives the guest 256 MiB of memory and ends when the guest writes its
