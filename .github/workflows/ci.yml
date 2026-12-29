@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: mkroening/rust-toolchain-toml@main
-      - run: cargo test -p rhyve-aarch64 --lib --target aarch64-unknown-linux-gnu
+      - run: cargo test -p rhyve-core -p rhyve-aarch64 --lib --target aarch64-unknown-linux-gnu
 
   run:
     name: Build and run (${{ matrix.arch }})

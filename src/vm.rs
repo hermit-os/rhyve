@@ -1,11 +1,13 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ptr::NonNull;
 
 use hermit_sync::SpinMutex;
 use rhyve_core::error::*;
+use rhyve_core::memory::GuestMemory;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::arch::GuestAddressSpace;
+use crate::arch::{self, GuestAddressSpace};
 use crate::uart::Uart;
 use crate::vcpu::{Cpu, CpuConfig, VCpu};
 
@@ -19,19 +21,6 @@ pub struct VmConfig {
 	pub guest_base: *mut u8,
 	/// Size of the guest memory buffer in bytes.
 	pub guest_size: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct VmMemoryLayout {
-	pub start_addr: *mut u8,
-	#[allow(dead_code)]
-	pub len: usize,
-}
-
-impl VmMemoryLayout {
-	pub fn new(start_addr: *mut u8, len: usize) -> Self {
-		Self { start_addr, len }
-	}
 }
 
 /// A virtual machine: the guest's physical address space plus the set of virtual
@@ -48,8 +37,8 @@ pub struct Vm {
 	address_space: GuestAddressSpace,
 	/// Emulated serial port (16550 UART).
 	uart: Arc<SpinMutex<Uart>>,
-	/// Describe the host memory layout of the VM
-	mem: VmMemoryLayout,
+	/// RAM of the guest.
+	mem: GuestMemory,
 	/// The virtual CPUs managed by this VM.
 	cpus: Vec<Cpu>,
 }
@@ -68,11 +57,15 @@ impl VirtualMachine for Vm {
 	/// guest-physical address space. No vCPU exists yet; add them with
 	/// [`Vm::create_cpu`].
 	fn new(id: VmId, config: Self::Config) -> Result<Self, HypervisorError> {
+		let base = NonNull::new(config.guest_base).ok_or(HypervisorError::AllocationFailed)?;
+		// SAFETY: The caller keeps the zeroed guest memory until the VM is dropped.
+		let mem = unsafe { GuestMemory::new(arch::RAM_START, base, config.guest_size) };
+
 		Ok(Self {
 			id,
 			address_space: GuestAddressSpace::new(&config)?,
 			uart: Arc::new(SpinMutex::new(Uart::new())),
-			mem: VmMemoryLayout::new(config.guest_base, config.guest_size),
+			mem,
 			cpus: Vec::new(),
 		})
 	}
