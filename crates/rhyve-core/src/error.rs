@@ -24,4 +24,6 @@ pub enum HypervisorError {
 	VmUnsupported,
 	#[error("Unknown VM exit basic reason")]
 	UnknownVMExitReason,
+	#[error("Guest passed the invalid address {0:#x}")]
+	InvalidGuestAddress(u64),
 }

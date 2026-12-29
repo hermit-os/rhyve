@@ -1,17 +1,19 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::mem::offset_of;
 use core::ops::ControlFlow;
 use core::time::Duration;
 
 use hermit_sync::SpinMutex;
 use rhyve_core::error::HypervisorError;
+use rhyve_core::memory::GuestMemory;
 use rhyve_core::{ExitReason, VcpuBackend};
 use uhyve_interface::v2::HypercallAddress;
 use uhyve_interface::v2::parameters::*;
 
 use crate::arch::{self, GuestRegisters};
 use crate::uart::Uart;
-use crate::vm::{VmId, VmMemoryLayout};
+use crate::vm::VmId;
 
 pub type VCpuId = usize;
 
@@ -45,8 +47,8 @@ pub struct Cpu {
 	id: VCpuId,
 	/// Emulated serial port (16550 UART).
 	uart: Arc<SpinMutex<Uart>>,
-	/// Description of the VM layout
-	mem: VmMemoryLayout,
+	/// RAM of the guest, which hypercalls refer to
+	mem: GuestMemory,
 	/// The virtualization backend driving this vCPU.
 	backend: Box<dyn VcpuBackend<GuestRegisters>>,
 }
@@ -59,7 +61,7 @@ pub trait VCpu: Sized {
 		vm_id: VmId,
 		vcpu_id: VCpuId,
 		uart: Arc<SpinMutex<Uart>>,
-		mem: VmMemoryLayout,
+		mem: GuestMemory,
 		backend: Box<dyn VcpuBackend<GuestRegisters>>,
 	) -> Self;
 
@@ -83,7 +85,7 @@ impl VCpu for Cpu {
 		vm_id: VmId,
 		vcpu_id: VCpuId,
 		uart: Arc<SpinMutex<Uart>>,
-		mem: VmMemoryLayout,
+		mem: GuestMemory,
 		backend: Box<dyn VcpuBackend<GuestRegisters>>,
 	) -> Self {
 		Self {
@@ -115,7 +117,7 @@ impl VCpu for Cpu {
 						// uhyve passes the hypercall argument (a scalar value or the
 						// guest-physical address of a parameter struct) in RDI; the
 						// `out dx, eax` only carries a fixed magic in EAX.
-						if self.hypercall(hypercall, self.registers().rdi).is_break() {
+						if self.hypercall(hypercall, self.registers().rdi)?.is_break() {
 							return Ok(());
 						}
 						continue;
@@ -133,7 +135,7 @@ impl VCpu for Cpu {
 				#[cfg(target_arch = "aarch64")]
 				ExitReason::MmioWrite { address, value } => {
 					if let Ok(hypercall) = HypercallAddress::try_from(address) {
-						if self.hypercall(hypercall, value).is_break() {
+						if self.hypercall(hypercall, value)?.is_break() {
 							return Ok(());
 						}
 						continue;
@@ -203,57 +205,71 @@ impl Cpu {
 	/// (<https://github.com/hermit-os/uhyve>) and breaks, if the guest exits.
 	///
 	/// `data` is either a scalar (exit code / byte) or the guest-physical address
-	/// of a parameter struct in guest RAM.
-	fn hypercall(&mut self, hypercall: HypercallAddress, data: u64) -> ControlFlow<()> {
+	/// of a parameter struct in guest RAM. An address outside of the RAM ends the
+	/// run with an error.
+	fn hypercall(
+		&mut self,
+		hypercall: HypercallAddress,
+		data: u64,
+	) -> Result<ControlFlow<()>, HypervisorError> {
+		/// Writes a single field of the parameters back to the guest.
+		macro_rules! set_field {
+			($params:ty, $field:ident, $value:expr) => {{
+				// Ties the type of the value to the type of the field
+				fn typed<T>(_field: fn($params) -> T, value: T) -> T {
+					value
+				}
+				let addr = data.wrapping_add(offset_of!($params, $field) as u64);
+				self.mem.write(addr, typed(|p| p.$field, $value))?;
+			}};
+		}
+
 		match hypercall {
-			HypercallAddress::Exit => return ControlFlow::Break(()),
+			HypercallAddress::Exit => return Ok(ControlFlow::Break(())),
 			HypercallAddress::SerialWriteByte => {
 				self.uart.lock().write_buffer(alloc::vec![data as u8]);
 			}
-			HypercallAddress::SerialWriteBuffer => unsafe {
-				let p = &*self.guest_ptr::<SerialWriteBufferParams>(data);
-				let buf = core::slice::from_raw_parts(
-					self.guest_ptr::<u8>(p.buf.as_u64()),
-					p.len as usize,
-				);
-				self.uart.lock().write_buffer(buf.to_vec());
-			},
-			HypercallAddress::FileWrite => unsafe {
-				let p = &mut *self.guest_ptr::<WriteParams>(data);
-				if p.fd == 1 || p.fd == 2 {
+			HypercallAddress::SerialWriteBuffer => {
+				// SAFETY: The struct consists of integers.
+				let p = unsafe { self.mem.read::<SerialWriteBufferParams>(data)? };
+				let buf = self.mem.read_bytes(p.buf.as_u64(), p.len)?;
+				self.uart.lock().write_buffer(buf);
+			}
+			HypercallAddress::FileWrite => {
+				// SAFETY: The struct consists of integers.
+				let p = unsafe { self.mem.read::<WriteParams>(data)? };
+				let ret = if p.fd == 1 || p.fd == 2 {
 					// stdout / stderr → console and the output stream.
-					let buf = core::slice::from_raw_parts(
-						self.guest_ptr::<u8>(p.buf.as_u64()),
-						p.len as usize,
-					);
-					self.uart.lock().write_buffer(buf.to_vec());
-					p.ret = p.len as i64;
+					let buf = self.mem.read_bytes(p.buf.as_u64(), p.len)?;
+					self.uart.lock().write_buffer(buf);
+					p.len as i64
 				} else {
-					p.ret = -1; // host file I/O is not supported
-				}
-			},
+					-1 // host file I/O is not supported
+				};
+				set_field!(WriteParams, ret, ret);
+			}
 			// Host file I/O is not implemented; report an error so the
 			// guest fails gracefully instead of hanging.
-			HypercallAddress::FileRead => unsafe {
-				(*self.guest_ptr::<ReadParams>(data)).ret = -1;
-			},
-			HypercallAddress::FileOpen => unsafe {
-				(*self.guest_ptr::<OpenParams>(data)).ret = -1;
-			},
-			HypercallAddress::FileClose => unsafe {
-				(*self.guest_ptr::<CloseParams>(data)).ret = -1;
-			},
-			HypercallAddress::FileLseek => unsafe {
-				(*self.guest_ptr::<LseekParams>(data)).offset = -1;
-			},
-			HypercallAddress::FileUnlink => unsafe {
-				(*self.guest_ptr::<UnlinkParams>(data)).ret = -1;
-			},
+			HypercallAddress::FileRead => {
+				set_field!(ReadParams, ret, -1);
+			}
+			HypercallAddress::FileOpen => {
+				set_field!(OpenParams, ret, -1);
+			}
+			HypercallAddress::FileClose => {
+				set_field!(CloseParams, ret, -1);
+			}
+			HypercallAddress::FileLseek => {
+				set_field!(LseekParams, offset, -1);
+			}
+			HypercallAddress::FileUnlink => {
+				set_field!(UnlinkParams, ret, -1);
+			}
 			// No console input and no shared memory.
 			_ => {}
 		}
 
-		ControlFlow::Continue(())
+		Ok(ControlFlow::Continue(()))
 	}
 
 	/// Returns the register of the serial port at `address`, or 0 for any other
@@ -268,16 +284,6 @@ impl Cpu {
 		if let Some(offset) = serial_register(address) {
 			let _ = self.uart.lock().write(offset, value);
 		}
-	}
-
-	/// Translates a guest-physical address into a raw pointer into the host's
-	/// mapping of the guest's RAM (guest-physical [`arch::RAM_START`] is at
-	/// `mem.start_addr`).
-	fn guest_ptr<T>(&self, gpa: u64) -> *mut T {
-		self.mem
-			.start_addr
-			.wrapping_add(gpa.wrapping_sub(arch::RAM_START) as usize)
-			.cast()
 	}
 }
 
