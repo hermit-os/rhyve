@@ -1,3 +1,5 @@
+use core::arch::x86_64::_rdtsc;
+
 /// x2APIC timer registers, accessed by the guest via RDMSR/WRMSR. The MSR
 /// permission map intercepts every access in this range, so the local-APIC timer
 /// is emulated entirely in the WRMSR handler (mirroring the VT-x backend).
@@ -31,4 +33,49 @@ pub struct ApicTimer {
 	pub deadline: Option<u64>,
 	/// Period in TSC ticks, used to re-arm a periodic timer after it expires.
 	pub period: Option<u64>,
+}
+
+impl ApicTimer {
+	/// Returns whether the timer is armed and its deadline has elapsed.
+	pub fn is_due(&self) -> bool {
+		self.deadline
+			.is_some_and(|deadline| unsafe { _rdtsc() } >= deadline)
+	}
+
+	/// Expires the armed timer and re-arms it in periodic mode. Returns the
+	/// vector to inject, unless the timer is masked.
+	pub fn expire(&mut self) -> Option<u8> {
+		let deadline = self.deadline.take()?;
+		self.deadline = self.period.map(|period| deadline.saturating_add(period));
+
+		(!self.masked).then_some(self.vector)
+	}
+}
+
+/// Interrupt vectors waiting to be injected into the guest.
+#[derive(Default)]
+pub struct PendingVectors([u64; 4]);
+
+impl PendingVectors {
+	pub fn insert(&mut self, vector: u8) {
+		self.0[usize::from(vector / 64)] |= 1 << (vector % 64);
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.0 == [0; 4]
+	}
+
+	/// Removes and returns the vector with the highest priority.
+	pub fn pop(&mut self) -> Option<u8> {
+		let (index, bits) = self
+			.0
+			.iter_mut()
+			.enumerate()
+			.rev()
+			.find(|(_, bits)| **bits != 0)?;
+		let bit = bits.ilog2();
+		*bits &= !(1 << bit);
+
+		Some((index as u32 * 64 + bit) as u8)
+	}
 }

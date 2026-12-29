@@ -48,6 +48,9 @@ pub enum ExitReason {
 	Success,
 	/// I/O ports access
 	IoInstruction(u64),
+	/// The guest waits for an interrupt, at the latest until its timer expires
+	/// at the TSC value `deadline`
+	Halt { deadline: Option<u64> },
 	/// Shutdown system
 	Shutdown,
 }

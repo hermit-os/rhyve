@@ -15,7 +15,7 @@ mod vmcb;
 use alloc::alloc::{Layout, alloc};
 use alloc::boxed::Box;
 use core::arch::asm;
-use core::arch::x86_64::{__cpuid_count, _rdtsc};
+use core::arch::x86_64::_rdtsc;
 use core::mem::MaybeUninit;
 
 pub use npt::Npt;
@@ -129,9 +129,8 @@ pub struct SvmCpu {
 	/// Emulated local-APIC timer state.
 	apic_timer: ApicTimer,
 
-	/// Interrupt vector waiting to be injected into the guest (e.g. an expired
-	/// timer), if the guest could not accept it at the time it became pending.
-	pending_vector: Option<u8>,
+	/// Interrupt vectors waiting to be injected into the guest.
+	pending: PendingVectors,
 
 	/// The guest's extended FP state, preserved across runs ([`fpu`](crate::fpu)).
 	guest_fpu: Box<FpuState>,
@@ -186,7 +185,7 @@ impl SvmCpu {
 			host_save_pa,
 			regs,
 			apic_timer: ApicTimer::default(),
-			pending_vector: None,
+			pending: PendingVectors::default(),
 			guest_fpu: Box::new(FpuState::init_guest()),
 			host_fpu: Box::new(FpuState::scratch()),
 		};
@@ -291,19 +290,10 @@ impl SvmCpu {
 	/// next period. Called on every exit, so a busy guest is polled through its
 	/// natural exits and an idle one through the intercepted HLT exits.
 	fn service_timer(&mut self) {
-		let Some(deadline) = self.apic_timer.deadline else {
-			return;
-		};
-		if unsafe { _rdtsc() } < deadline {
-			return;
-		}
-
-		self.apic_timer.deadline = None;
-		if !self.apic_timer.masked {
-			self.pending_vector = Some(self.apic_timer.vector);
-		}
-		if let Some(period) = self.apic_timer.period {
-			self.apic_timer.deadline = Some(deadline.saturating_add(period));
+		if self.apic_timer.is_due()
+			&& let Some(vector) = self.apic_timer.expire()
+		{
+			self.pending.insert(vector);
 		}
 	}
 
@@ -317,15 +307,13 @@ impl SvmCpu {
 		let interruptible = self.regs.rflags & (1 << 9) != 0 // RFLAGS.IF
 			&& self.vmcb.read_u64(vmcb::INT_STATE) & 1 == 0; // no interrupt shadow
 
-		match self.pending_vector {
-			Some(vector) if interruptible => {
-				// Valid (bit 31) | external-interrupt type (bits 10:8 = 0) | vector.
-				let event = (1u64 << 31) | u64::from(vector);
-				self.vmcb.write_u64(vmcb::EVENTINJ, event);
-				self.pending_vector = None;
-			}
-			_ => self.vmcb.write_u64(vmcb::EVENTINJ, 0),
-		}
+		let event = if interruptible && let Some(vector) = self.pending.pop() {
+			// Valid (bit 31) | external-interrupt type (bits 10:8 = 0) | vector.
+			(1u64 << 31) | u64::from(vector)
+		} else {
+			0
+		};
+		self.vmcb.write_u64(vmcb::EVENTINJ, event);
 	}
 }
 
@@ -394,9 +382,8 @@ impl VcpuBackend<GuestRegisters> for SvmCpu {
 			}
 			exitcode::CPUID => {
 				// Execute CPUID on behalf of the guest and pass the result back.
-				// `eax` selects the leaf, `ecx` the sub-leaf. (As with the VT-x
-				// backend the host values are forwarded verbatim for now.)
-				let result = __cpuid_count(self.regs.rax as u32, self.regs.rcx as u32);
+				// `eax` selects the leaf, `ecx` the sub-leaf.
+				let result = crate::guest_cpuid(self.regs.rax as u32, self.regs.rcx as u32);
 				self.regs.rax = u64::from(result.eax);
 				self.regs.rbx = u64::from(result.ebx);
 				self.regs.rcx = u64::from(result.ecx);
