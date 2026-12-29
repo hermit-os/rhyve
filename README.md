@@ -29,7 +29,7 @@ serial output stream back to your browser.
   ```
 - A Hermit [**guest image**](https://github.com/hermit-os/kernel/tree/main/examples)
   to run — any Hermit unikernel application binary. A
-  ready-made `hello_world` is included under `data/x86_64/`.
+  ready-made `hello_world` is included under `data/x86_64/` and `data/aarch64/`.
 
 Cargo fetches the [Hermit kernel](https://github.com/hermit-os/kernel) and builds
 it together with rhyve. To use a local checkout instead, pass a patch to Cargo:
@@ -40,7 +40,7 @@ cargo build --release --config 'patch."https://github.com/hermit-os/kernel.git".
 
 ## Building and running
 
-rhyve targets `x86_64-unknown-hermit` and is launched under QEMU by the runner
+rhyve targets `x86_64-unknown-hermit` by default and is launched under QEMU by the runner
 configured in `.cargo/config.toml`. Always use a **release** build (the debug
 build does not boot reliably):
 
@@ -55,6 +55,24 @@ rhyve upload service listening on http://0.0.0.0:9975/
 ```
 
 The QEMU runner forwards host port **9975** to the service.
+
+### AArch64
+
+On AArch64, a hypervisor has to run in EL2, but the Hermit loader drops to EL1.
+`rhyve-shim`, a small binary of the crate `rhyve-aarch64`, boots ahead of the
+loader, stays resident in EL2 and lets rhyve install its world switch there.
+
+The runner emulates the machine (`-M virt,virtualization=on`), so neither KVM nor
+an AArch64 host is needed:
+
+```sh
+gh release download loader-0.5.9 --repo hermit-os/kernel --pattern hermit-loader-aarch64-elf --output hermit-loader-aarch64
+cargo shim
+cargo run --release --target aarch64-unknown-hermit
+```
+
+The port requires a GICv3 and supports one host core and one vCPU per guest.
+Guest images have to be built for `aarch64-unknown-hermit`.
 
 ## Usage
 

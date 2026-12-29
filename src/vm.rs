@@ -1,44 +1,35 @@
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use hermit_sync::SpinMutex;
 use rhyve_core::error::*;
 use tokio::sync::mpsc::UnboundedSender;
-use x86_64::VirtAddr;
 
-use crate::svm::Npt;
+use crate::arch::GuestAddressSpace;
 use crate::uart::Uart;
 use crate::vcpu::{Cpu, CpuConfig, VCpu};
-use crate::vmx::{Ept, NestedPaging, Page};
-use crate::{HypervisorExtension, check_supported_cpu};
 
 pub type VmId = usize;
 
 /// Configuration describing a virtual machine's guest memory.
 #[derive(Debug, Clone, Copy)]
 pub struct VmConfig {
-	/// Host-virtual base address of the guest memory buffer; its offsets are the
-	/// guest-physical addresses.
+	/// Host-virtual base address of the guest memory buffer, which is mapped to
+	/// the guest-physical address [`RAM_START`](crate::arch::RAM_START).
 	pub guest_base: *mut u8,
 	/// Size of the guest memory buffer in bytes.
 	pub guest_size: usize,
 }
 
-/// Guest-physical base of the local APIC MMIO (default `IA32_APIC_BASE`).
-pub const LAPIC_BASE: u64 = 0xFEE0_0000;
-/// Guest-physical base of the I/O APIC MMIO.
-pub const IOAPIC_BASE: u64 = 0xFEC0_0000;
-
 #[derive(Debug, Clone, Copy)]
 pub struct VmMemoryLayout {
-	pub start_addr: VirtAddr,
+	pub start_addr: *mut u8,
 	#[allow(dead_code)]
 	pub len: usize,
 }
 
 impl VmMemoryLayout {
-	pub fn new(start_addr: VirtAddr, len: usize) -> Self {
+	pub fn new(start_addr: *mut u8, len: usize) -> Self {
 		Self { start_addr, len }
 	}
 }
@@ -47,27 +38,16 @@ impl VmMemoryLayout {
 /// CPUs that execute within it.
 ///
 /// The nested page tables are built once and owned here; every [`Cpu`] of this
-/// VM shares them through the nested-paging pointer ([`NestedPaging::pointer`]).
+/// VM shares them.
 /// This is what lets a single VM manage several vCPUs over one guest-physical
 /// address space, regardless of the active backend.
 pub struct Vm {
 	/// Id of the virtual machine instance.
 	id: VmId,
-	/// Nested page tables mapping the guest-physical address space, shared by all
-	/// vCPUs of this VM.
-	paging: Box<dyn NestedPaging>,
+	/// Guest-physical address space, shared by all vCPUs of this VM.
+	address_space: GuestAddressSpace,
 	/// Emulated serial port (16550 UART).
 	uart: Arc<SpinMutex<Uart>>,
-	/// APIC-access page for hardware APIC virtualization, mapped at [`LAPIC_BASE`]
-	/// in the guest. Owned here so it stays alive while the EPT references it.
-	#[allow(dead_code)]
-	apic_access_page: Box<Page>,
-	/// Dummy page backing the (not yet emulated) I/O APIC MMIO, so guest accesses
-	/// do not fault. Owned here for the same reason.
-	#[allow(dead_code)]
-	ioapic_page: Box<Page>,
-	/// Host-physical address of the APIC-access page, handed to each vCPU.
-	apic_access_hpa: u64,
 	/// Describe the host memory layout of the VM
 	mem: VmMemoryLayout,
 	/// The virtual CPUs managed by this VM.
@@ -88,33 +68,11 @@ impl VirtualMachine for Vm {
 	/// guest-physical address space. No vCPU exists yet; add them with
 	/// [`Vm::create_cpu`].
 	fn new(id: VmId, config: Self::Config) -> Result<Self, HypervisorError> {
-		// Backend-selection point: pick the nested-paging scheme matching the host
-		// CPU's virtualization extension (AMD-V NPT or Intel VT-x EPT). This must
-		// agree with the vCPU backend chosen in `Cpu::new`.
-		let mut paging: Box<dyn NestedPaging> =
-			if matches!(check_supported_cpu(), Ok(HypervisorExtension::Svm)) {
-				Box::new(unsafe { Npt::new(config.guest_base, config.guest_size)? })
-			} else {
-				Box::new(unsafe { Ept::new(config.guest_base, config.guest_size)? })
-			};
-
-		// Back the APIC MMIO regions: the local APIC via a dedicated APIC-access
-		// page (used by hardware APIC virtualization), the I/O APIC via a plain
-		// page so its accesses do not fault until it is emulated.
-		let apic_access_page = Page::zeroed()?;
-		let ioapic_page = Page::zeroed()?;
-		let apic_access_hpa = apic_access_page.host_physical()?;
-		paging.map_mmio(LAPIC_BASE, apic_access_hpa)?;
-		paging.map_mmio(IOAPIC_BASE, ioapic_page.host_physical()?)?;
-
 		Ok(Self {
 			id,
-			paging,
+			address_space: GuestAddressSpace::new(&config)?,
 			uart: Arc::new(SpinMutex::new(Uart::new())),
-			apic_access_page,
-			ioapic_page,
-			apic_access_hpa,
-			mem: VmMemoryLayout::new(VirtAddr::from_ptr(config.guest_base), config.guest_size),
+			mem: VmMemoryLayout::new(config.guest_base, config.guest_size),
 			cpus: Vec::new(),
 		})
 	}
@@ -144,18 +102,17 @@ impl Vm {
 		stack_pointer: u64,
 	) -> Result<&mut Cpu, HypervisorError> {
 		let config = CpuConfig {
-			nested_paging_pointer: self.paging.pointer()?,
-			apic_access_hpa: self.apic_access_hpa,
 			entry_point,
 			stack_pointer,
 		};
 		let vcpu_id = self.cpus.len();
+		let backend = self.address_space.create_backend(vcpu_id as u64, &config)?;
 		self.cpus.push(Cpu::new(
 			self.id,
 			vcpu_id,
 			self.uart.clone(),
 			self.mem,
-			config,
+			backend,
 		));
 
 		Ok(self.cpus.last_mut().unwrap())

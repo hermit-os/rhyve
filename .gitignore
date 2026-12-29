@@ -21,6 +21,7 @@ target/
 
 # Hermit loader binary (downloaded/built artifact)
 hermit-loader-x86_64
+hermit-loader-aarch64
 
 # FAT disk holding the guest images
 disk.img
