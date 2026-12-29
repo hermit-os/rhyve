@@ -41,7 +41,7 @@ rhyve-x86 = { path = "crates/rhyve-x86" }
 x86_64 = "0.15"
 
 [features]
-default = ["pci", "pci-ids", "fsgsbase", "kernel-stack", "acpi", "dns", "dhcpv4", "tcp", "udp", "virtio-net", "virtio-blk", "virtio-fs", "virtio-vsock", "loader"]
+default = ["pci", "pci-ids", "fsgsbase", "kernel-stack", "acpi", "dns", "dhcpv4", "tcp", "udp", "virtio-net", "virtio-blk", "virtio-fs", "virtio-vsock", "loader", "preemptive"]
 pci = ["hermit/pci"]
 pci-ids = ["hermit/pci-ids"]
 acpi = ["hermit/acpi"]
@@ -59,9 +59,11 @@ kernel-stack = ["hermit/kernel-stack"]
 #ixgbe = ["hermit/ixgbe"]
 idle-poll = ["hermit/idle-poll"]
 loader = ["hermit/loader"]
+preemptive = ["hermit/preemptive"]
 
 # tokio/socket2 do not support the hermit target upstream; use the hermit-os
 # forks (as the axum example of the kernel does) so async networking builds.
 [patch.crates-io]
+mio = { git = "https://github.com/hermit-os/mio.git", branch = "fix/poll-lost-wakeup" }
 socket2 = { git = "https://github.com/hermit-os/socket2.git", branch = "v0.5.x" }
 tokio = { git = "https://github.com/hermit-os/tokio.git", branch = "v/tokio-1.45.0" }
