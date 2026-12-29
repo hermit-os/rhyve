@@ -6,6 +6,7 @@ extern crate alloc;
 
 use hermit as _;
 
+mod arch;
 mod fdt;
 mod uart;
 mod vcpu;
@@ -19,29 +20,20 @@ use std::time::SystemTime;
 use hermit_entry::boot_info::*;
 use hermit_entry::elf::{KernelObject, LoadedKernel};
 use rhyve_core::error::HypervisorError;
-use rhyve_x86::*;
 use time::OffsetDateTime;
 use tokio::fs::{File, create_dir, remove_file};
 use tokio::io::AsyncWriteExt;
-use x86_64::VirtAddr;
-use x86_64::registers::control::Cr3;
-use x86_64::structures::paging::page::{
-	PageSize, Size2MiB as LargePageSize, Size4KiB as BasePageSize,
-};
-use x86_64::structures::paging::{OffsetPageTable, PageTable, Translate};
 
 use crate::fdt::Fdt;
 use crate::vcpu::VCpu;
 use crate::vm::{VirtualMachine, Vm, VmConfig};
 
-// I/O port base of the guest's emulated serial port.
-const SERIAL_BASE: u16 = 0x800;
 /// Directory of the guest images. The hermit kernel mounts the FAT disk at `/root`.
 const IMAGE_DIR: &str = "/root";
-/// Guest-physical address of the flattened device tree.
+/// Offset of the flattened device tree in the guest memory.
 const FDT_OFFSET: u64 = 0x5000;
-/// Initial guest stack pointer (grows down, below the loaded kernel).
-const BOOT_STACK_TOP: u64 = 0x70000;
+/// Alignment of the guest memory and granularity of its size.
+const LARGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 
 unsafe extern "C" {
 	safe fn sys_get_processor_frequency() -> u16;
@@ -52,14 +44,7 @@ struct HermitHostMemory;
 
 impl rhyve_core::HostMemory for HermitHostMemory {
 	fn virtual_to_physical(&self, vaddr: u64) -> Option<u64> {
-		let level_4_table = Cr3::read().0.start_address().as_u64() as *mut PageTable;
-		// SAFETY: The hermit kernel identity-maps the physical memory.
-		let page_table =
-			unsafe { OffsetPageTable::new(&mut *level_4_table, VirtAddr::new_truncate(0)) };
-
-		page_table
-			.translate_addr(VirtAddr::try_new(vaddr).ok()?)
-			.map(|paddr| paddr.as_u64())
+		arch::virtual_to_physical(vaddr)
 	}
 }
 
@@ -72,10 +57,10 @@ fn load_guest_image(
 	let buffer = std::fs::read(image).map_err(|_| HypervisorError::IoError)?;
 
 	let elf_kernel = KernelObject::parse(&buffer).map_err(|_| HypervisorError::ParseError)?;
-	let kernel_offset = 128 * BasePageSize::SIZE;
+	let kernel_offset = arch::KERNEL_OFFSET as usize;
 	let loaded_kernel = elf_kernel.load_kernel(
-		&mut guest_slice[kernel_offset as usize..kernel_offset as usize + elf_kernel.mem_size()],
-		kernel_offset,
+		&mut guest_slice[kernel_offset..kernel_offset + elf_kernel.mem_size()],
+		arch::RAM_START + arch::KERNEL_OFFSET,
 	);
 
 	Ok(loaded_kernel)
@@ -92,8 +77,7 @@ fn init_hypervisor(
 	);
 
 	// Create slice for the guest
-	let layout =
-		unsafe { Layout::from_size_align_unchecked(guest_size, LargePageSize::SIZE as usize) };
+	let layout = unsafe { Layout::from_size_align_unchecked(guest_size, LARGE_PAGE_SIZE) };
 	// Keep the allocation around so it can be freed after the run (otherwise every
 	// `/run` would leak 512 MiB).
 	let allocation = Global.allocate(layout).unwrap();
@@ -108,15 +92,17 @@ fn init_hypervisor(
 	debug!("LoadInfo {:x?}", loaded_kernel.load_info);
 
 	let load_info = loaded_kernel.load_info;
+	let guest_range = arch::RAM_START..arch::RAM_START + guest_size as u64;
+	let kernel_range = load_info.kernel_image_addr_range.clone();
 	let duration = SystemTime::now()
 		.duration_since(SystemTime::UNIX_EPOCH)
 		.expect("Unable to create time sinde UNIX_EPOCH");
 	let cpu_freq: u32 = sys_get_processor_frequency().into();
 	let boot_info = BootInfo {
 		hardware_info: HardwareInfo {
-			phys_addr_range: 0..guest_size as u64,
-			serial_port_base: SerialPortBase::new(SERIAL_BASE),
-			device_tree: Some(NonZero::new(FDT_OFFSET).unwrap()),
+			phys_addr_range: guest_range.clone(),
+			serial_port_base: arch::serial_port_base(),
+			device_tree: Some(NonZero::new(arch::RAM_START + FDT_OFFSET).unwrap()),
 		},
 		load_info,
 		platform_info: PlatformInfo::Uhyve {
@@ -132,7 +118,8 @@ fn init_hypervisor(
 
 	let fdt = Fdt::new("uhyve")
 		.unwrap()
-		.memory(0..guest_size as u64)
+		.memory(guest_range)
+		.and_then(arch::describe_devices)
 		.unwrap()
 		.finish()
 		.unwrap();
@@ -143,12 +130,16 @@ fn init_hypervisor(
 			.copy_from_slice(fdt.as_slice());
 
 		let raw_boot_info_ptr =
-			&mut guest_slice[BOOT_INFO_OFFSET as usize] as *mut _ as *mut RawBootInfo;
+			&mut guest_slice[arch::BOOT_INFO_OFFSET as usize] as *mut _ as *mut RawBootInfo;
 		*raw_boot_info_ptr = RawBootInfo::from(boot_info);
 	}
 
-	// Set up the guest's boot GDT and page tables in guest memory.
-	init_guest_memory(guest_slice);
+	// Set up the guest's page tables in guest memory.
+	arch::init_guest_memory(
+		guest_slice,
+		(kernel_range.start - arch::RAM_START) as usize
+			..(kernel_range.end - arch::RAM_START) as usize,
+	);
 
 	// The guest runs with host interrupts left ENABLED: the backend intercepts
 	// physical interrupts (SVM `INTERCEPT_INTR` + `clgi`/`stgi`) so every host
@@ -168,7 +159,7 @@ fn init_hypervisor(
 		)?;
 		// Stream the guest's serial output to the consumer as it is produced.
 		vm.set_output_sink(output);
-		let cpu = vm.create_cpu(loaded_kernel.entry_point, BOOT_STACK_TOP)?;
+		let cpu = vm.create_cpu(loaded_kernel.entry_point, arch::BOOT_STACK)?;
 		cpu.run()
 	};
 
@@ -527,7 +518,7 @@ async fn run_guest(
 		.mem_mib
 		.unwrap_or(DEFAULT_GUEST_MIB)
 		.max(MIN_GUEST_MIB);
-	let guest_size = (mem_mib << 20).next_multiple_of(LargePageSize::SIZE as usize);
+	let guest_size = (mem_mib << 20).next_multiple_of(LARGE_PAGE_SIZE);
 
 	let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 	let stream = UnboundedReceiverStream::new(rx).map(Ok::<Vec<u8>, std::io::Error>);
@@ -556,14 +547,13 @@ async fn main() {
 
 	simple_logger::init_with_level(log::Level::Info).unwrap();
 
-	match check_supported_cpu() {
-		Ok(HypervisorExtension::Vmx) => println!("Using the Intel VT-x (VMX) backend"),
-		Ok(HypervisorExtension::Svm) => println!("Using the AMD-V (SVM) backend"),
-		Err(_) => panic!("CPU doesn't support any virtualization extensions!"),
-	}
-
 	// Provide the host's virtual-to-physical translation to the backend.
 	rhyve_core::set_host_memory(&HOST_MEMORY);
+
+	match arch::init() {
+		Ok(backend) => println!("Using the {backend} backend"),
+		Err(_) => panic!("CPU doesn't support any virtualization extensions!"),
+	}
 
 	let app = axum::Router::new()
 		.route("/", axum::routing::get(index))

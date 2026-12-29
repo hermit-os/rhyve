@@ -48,8 +48,13 @@ pub enum ExitReason {
 	Success,
 	/// I/O ports access
 	IoInstruction(u64),
+	/// Write to a guest-physical address, which is not backed by memory
+	MmioWrite { address: u64, value: u64 },
+	/// Read from a guest-physical address, which is not backed by memory. The
+	/// result belongs in the general-purpose register `register`.
+	MmioRead { address: u64, register: usize },
 	/// The guest waits for an interrupt, at the latest until its timer expires
-	/// at the TSC value `deadline`
+	/// at the value `deadline` of the TSC or the virtual counter
 	Halt { deadline: Option<u64> },
 	/// Shutdown system
 	Shutdown,

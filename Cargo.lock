@@ -249,6 +249,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5b9e9908e50b47ebbc3d6fd66ed295b997c270e8d2312a035bcc62722a160ef"
 
 [[package]]
+name = "fdt"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -706,10 +712,12 @@ name = "rhyve"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "fdt",
  "hermit",
  "hermit-entry",
  "hermit-sync",
  "log",
+ "rhyve-aarch64",
  "rhyve-core",
  "rhyve-x86",
  "serde",
@@ -720,6 +728,15 @@ dependencies = [
  "uhyve-interface",
  "vm-fdt",
  "x86_64",
+]
+
+[[package]]
+name = "rhyve-aarch64"
+version = "0.1.0"
+dependencies = [
+ "hermit-sync",
+ "log",
+ "rhyve-core",
 ]
 
 [[package]]

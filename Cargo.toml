@@ -12,16 +12,15 @@ description = "A resource-aware Hyervisor"
 
 [workspace]
 members = [
+    "crates/rhyve-aarch64",
     "crates/rhyve-x86",
     "crates/rhyve-core"
 ]
 
 [dependencies]
-rhyve-x86 = { path = "crates/rhyve-x86" }
 rhyve-core = { path = "crates/rhyve-core" }
 log = "0.4"
 simple_logger = "5.2"
-x86_64 = "0.15"
 hermit-entry = { version = "0.10.10", features = ["loader"] }
 hermit-sync = "0.2"
 time = { version = "0.3", default-features = false }
@@ -32,6 +31,14 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros", "
 tokio-stream = { version = "0.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 uhyve-interface = "0.3.0"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rhyve-aarch64 = { path = "crates/rhyve-aarch64" }
+fdt = "0.1.5"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+rhyve-x86 = { path = "crates/rhyve-x86" }
+x86_64 = "0.15"
 
 [features]
 default = ["pci", "pci-ids", "fsgsbase", "kernel-stack", "acpi", "dns", "dhcpv4", "tcp", "udp", "virtio-net", "virtio-blk", "virtio-fs", "virtio-vsock", "loader"]
