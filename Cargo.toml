@@ -12,16 +12,15 @@ description = "A resource-aware Hyervisor"
 
 [workspace]
 members = [
+    "crates/rhyve-aarch64",
     "crates/rhyve-x86",
     "crates/rhyve-core"
 ]
 
 [dependencies]
-rhyve-x86 = { path = "crates/rhyve-x86" }
 rhyve-core = { path = "crates/rhyve-core" }
 log = "0.4"
 simple_logger = "5.2"
-x86_64 = "0.15"
 hermit-entry = { version = "0.10.10", features = ["loader"] }
 hermit-sync = "0.2"
 time = { version = "0.3", default-features = false }
@@ -33,8 +32,16 @@ tokio-stream = { version = "0.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 uhyve-interface = "0.3.0"
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rhyve-aarch64 = { path = "crates/rhyve-aarch64" }
+fdt = "0.1.5"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+rhyve-x86 = { path = "crates/rhyve-x86" }
+x86_64 = "0.15"
+
 [features]
-default = ["pci", "pci-ids", "fsgsbase", "kernel-stack", "acpi", "dns", "dhcpv4", "tcp", "udp", "virtio-net", "virtio-blk", "virtio-fs", "virtio-vsock", "loader"]
+default = ["pci", "pci-ids", "fsgsbase", "kernel-stack", "acpi", "dns", "dhcpv4", "tcp", "udp", "virtio-net", "virtio-blk", "virtio-fs", "virtio-vsock", "loader", "preemptive"]
 pci = ["hermit/pci"]
 pci-ids = ["hermit/pci-ids"]
 acpi = ["hermit/acpi"]
@@ -52,9 +59,11 @@ kernel-stack = ["hermit/kernel-stack"]
 #ixgbe = ["hermit/ixgbe"]
 idle-poll = ["hermit/idle-poll"]
 loader = ["hermit/loader"]
+preemptive = ["hermit/preemptive"]
 
 # tokio/socket2 do not support the hermit target upstream; use the hermit-os
 # forks (as the axum example of the kernel does) so async networking builds.
 [patch.crates-io]
-socket2 = { git = "https://github.com/hermit-os/socket2.git", branch = "v0.5.x" }
-tokio = { git = "https://github.com/hermit-os/tokio.git", branch = "v/tokio-1.45.0" }
+mio = { git = "https://github.com/hermit-os/mio.git", branch = "fix/poll-lost-wakeup" }
+socket2 = { git = "https://github.com/hermit-os/socket2.git", branch = "v0.6.x" }
+tokio = { git = "https://github.com/hermit-os/tokio.git", branch = "v/tokio-1.55.1" }

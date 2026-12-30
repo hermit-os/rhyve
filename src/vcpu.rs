@@ -1,36 +1,33 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::arch::x86_64::_rdtsc;
+use core::mem::offset_of;
+use core::ops::ControlFlow;
 use core::time::Duration;
 
 use hermit_sync::SpinMutex;
-use rhyve_core::*;
+use rhyve_core::error::HypervisorError;
+use rhyve_core::memory::GuestMemory;
+use rhyve_core::{ExitReason, VcpuBackend};
+use uhyve_interface::v2::HypercallAddress;
+use uhyve_interface::v2::parameters::*;
 
-use crate::svm::SvmCpu;
+use crate::arch::{self, GuestRegisters};
 use crate::uart::Uart;
-use crate::vm::{VmId, VmMemoryLayout};
-use crate::vmx::{GuestRegisters, VmxCpu};
-use crate::{HypervisorError, HypervisorExtension, check_supported_cpu};
+use crate::vm::VmId;
 
 pub type VCpuId = usize;
 
 /// I/O ports (besides the uhyve `Exit` hypercall) whose write ends the run.
 /// `0xf4` is the `isa-debug-exit` port; `0x540` is the uhyve v1 exit port.
+#[cfg(target_arch = "x86_64")]
 const EXIT_PORTS: [u16; 2] = [0xf4, 0x540];
 
 /// Initial configuration of a virtual CPU.
 ///
 /// Describes the architectural state a [`Cpu`] starts executing with. The
-/// guest-physical address space is described once at the VM level; a vCPU only
-/// needs the nested-paging pointer that addresses it.
+/// guest-physical address space is described once at the VM level.
 #[derive(Debug, Clone, Copy)]
 pub struct CpuConfig {
-	/// Nested-paging pointer of the owning VM, shared by all of its vCPUs (the
-	/// EPT pointer on Intel VT-x, the nested CR3 on AMD-V).
-	pub nested_paging_pointer: u64,
-	/// Host-physical address of the VM's APIC-access page (for hardware APIC
-	/// virtualization).
-	pub apic_access_hpa: u64,
 	/// Initial instruction pointer (the guest entry point).
 	pub entry_point: u64,
 	/// Initial stack pointer.
@@ -41,10 +38,8 @@ pub struct CpuConfig {
 ///
 /// `Cpu` is the architecture-independent handle that implements [`VCpu`]. The
 /// actual virtualization work is delegated to a [`VcpuBackend`] held behind a
-/// trait object, so the backend (Intel VT-x today, other extensions later) can
-/// be swapped without touching `Cpu` or [`Vm`](crate::vm::Vm). The nested page
-/// tables are owned by the VM and shared with every `Cpu` via
-/// [`CpuConfig::eptp`].
+/// trait object, so the backend can be swapped without touching `Cpu` or
+/// [`Vm`](crate::vm::Vm).
 pub struct Cpu {
 	/// Id of the virtual machine this vCPU belongs to.
 	vm_id: VmId,
@@ -52,14 +47,13 @@ pub struct Cpu {
 	id: VCpuId,
 	/// Emulated serial port (16550 UART).
 	uart: Arc<SpinMutex<Uart>>,
-	/// Description of the VM layout
-	mem: VmMemoryLayout,
+	/// RAM of the guest, which hypercalls refer to
+	mem: GuestMemory,
 	/// The virtualization backend driving this vCPU.
 	backend: Box<dyn VcpuBackend<GuestRegisters>>,
 }
 
 pub trait VCpu: Sized {
-	type VCpuConfig;
 	type VCpuExitReasons;
 
 	// Create new Intialization instance
@@ -67,8 +61,8 @@ pub trait VCpu: Sized {
 		vm_id: VmId,
 		vcpu_id: VCpuId,
 		uart: Arc<SpinMutex<Uart>>,
-		mem: VmMemoryLayout,
-		config: Self::VCpuConfig,
+		mem: GuestMemory,
+		backend: Box<dyn VcpuBackend<GuestRegisters>>,
 	) -> Self;
 
 	/// Executes the VM, running in a loop until a VM-exit occurs.
@@ -84,48 +78,16 @@ pub trait VCpu: Sized {
 }
 
 impl VCpu for Cpu {
-	type VCpuConfig = CpuConfig;
 	type VCpuExitReasons = ();
 
-	/// Creates a virtual CPU and its virtualization backend. The backend enables
-	/// virtualization, configures the VM control structures with the VM's
-	/// nested-paging pointer and seeds the guest registers from `config` (RIP at
-	/// the entry point, RSP at the initial stack).
+	/// Creates a virtual CPU, which is driven by `backend`.
 	fn new(
 		vm_id: VmId,
 		vcpu_id: VCpuId,
 		uart: Arc<SpinMutex<Uart>>,
-		mem: VmMemoryLayout,
-		config: Self::VCpuConfig,
+		mem: GuestMemory,
+		backend: Box<dyn VcpuBackend<GuestRegisters>>,
 	) -> Self {
-		// Backend-selection point: pick the virtualization extension the host CPU
-		// supports. The paging scheme chosen in `Vm::new` must match (both query
-		// the same CPU, so they agree).
-		let backend: Box<dyn VcpuBackend<GuestRegisters>> =
-			if matches!(check_supported_cpu(), Ok(HypervisorExtension::Svm)) {
-				Box::new(
-					SvmCpu::new(
-						config.nested_paging_pointer,
-						config.apic_access_hpa,
-						vcpu_id as u64,
-						config.entry_point,
-						config.stack_pointer,
-					)
-					.expect("Failed to create the AMD-V backend of the vCPU"),
-				)
-			} else {
-				Box::new(
-					VmxCpu::new(
-						config.nested_paging_pointer,
-						config.apic_access_hpa,
-						vcpu_id as u64,
-						config.entry_point,
-						config.stack_pointer,
-					)
-					.expect("Failed to create the VT-x backend of the vCPU"),
-				)
-			};
-
 		Self {
 			vm_id,
 			id: vcpu_id,
@@ -140,10 +102,8 @@ impl VCpu for Cpu {
 			let reason = self.backend.run()?;
 
 			match reason {
+				#[cfg(target_arch = "x86_64")]
 				ExitReason::IoInstruction(q) => {
-					use uhyve_interface::v2::HypercallAddress;
-					use uhyve_interface::v2::parameters::*;
-
 					let is_in = (q >> 3) & 1 != 0; // Bit 3: 0 = OUT, 1 = IN
 					let port = (q >> 16) as u16; // Bits 16–31: port number
 
@@ -153,79 +113,41 @@ impl VCpu for Cpu {
 						return Ok(());
 					}
 
-					// uhyve hypercall interface (https://github.com/hermit-os/uhyve):
-					// an OUT's value is either a scalar (exit code / byte) or the
-					// guest-physical address of a parameter struct in guest RAM.
 					if !is_in && let Ok(hypercall) = HypercallAddress::try_from(port as u64) {
 						// uhyve passes the hypercall argument (a scalar value or the
 						// guest-physical address of a parameter struct) in RDI; the
 						// `out dx, eax` only carries a fixed magic in EAX.
-						let data = self.registers().rdi;
-						match hypercall {
-							HypercallAddress::Exit => return Ok(()),
-							HypercallAddress::SerialWriteByte => {
-								self.uart.lock().write_buffer(alloc::vec![data as u8]);
-							}
-							HypercallAddress::SerialWriteBuffer => unsafe {
-								let p = &*self.guest_ptr::<SerialWriteBufferParams>(data);
-								let buf = core::slice::from_raw_parts(
-									self.guest_ptr::<u8>(p.buf.as_u64()),
-									p.len as usize,
-								);
-								self.uart.lock().write_buffer(buf.to_vec());
-							},
-							HypercallAddress::FileWrite => unsafe {
-								let p = &mut *self.guest_ptr::<WriteParams>(data);
-								if p.fd == 1 || p.fd == 2 {
-									// stdout / stderr → console and the output stream.
-									let buf = core::slice::from_raw_parts(
-										self.guest_ptr::<u8>(p.buf.as_u64()),
-										p.len as usize,
-									);
-									self.uart.lock().write_buffer(buf.to_vec());
-									p.ret = p.len as i64;
-								} else {
-									p.ret = -1; // host file I/O is not supported
-								}
-							},
-							// Host file I/O is not implemented; report an error so the
-							// guest fails gracefully instead of hanging.
-							HypercallAddress::FileRead => unsafe {
-								(*self.guest_ptr::<ReadParams>(data)).ret = -1;
-							},
-							HypercallAddress::FileOpen => unsafe {
-								(*self.guest_ptr::<OpenParams>(data)).ret = -1;
-							},
-							HypercallAddress::FileClose => unsafe {
-								(*self.guest_ptr::<CloseParams>(data)).ret = -1;
-							},
-							HypercallAddress::FileLseek => unsafe {
-								(*self.guest_ptr::<LseekParams>(data)).offset = -1;
-							},
-							HypercallAddress::FileUnlink => unsafe {
-								(*self.guest_ptr::<UnlinkParams>(data)).ret = -1;
-							},
-							// No console input and no shared memory.
-							_ => {}
+						if self.hypercall(hypercall, self.registers().rdi)?.is_break() {
+							return Ok(());
 						}
 						continue;
 					}
 
-					// Only the guest's serial port (8 consecutive ports from the base)
-					// is emulated; other I/O is swallowed.
-					let serial = (crate::SERIAL_BASE..crate::SERIAL_BASE + 8).contains(&port);
-					let offset = port.wrapping_sub(crate::SERIAL_BASE);
-
+					// Only the guest's serial port is emulated; other I/O is swallowed.
 					let rax = self.registers().rax;
 					if is_in {
-						let value = if serial {
-							self.uart.lock().read(offset)
-						} else {
-							0
-						};
+						let value = self.read_serial(port.into());
 						self.registers_mut().rax = (rax & !0xff) | u64::from(value);
-					} else if serial {
-						let _ = self.uart.lock().write(offset, rax as u8);
+					} else {
+						self.write_serial(port.into(), rax as u8);
+					}
+				}
+				#[cfg(target_arch = "aarch64")]
+				ExitReason::MmioWrite { address, value } => {
+					if let Ok(hypercall) = HypercallAddress::try_from(address) {
+						if self.hypercall(hypercall, value)?.is_break() {
+							return Ok(());
+						}
+						continue;
+					}
+					self.write_serial(address, value as u8);
+				}
+				#[cfg(target_arch = "aarch64")]
+				ExitReason::MmioRead { address, register } => {
+					let value = self.read_serial(address);
+					// Register 31 is the zero register
+					if let Some(register) = self.registers_mut().x.get_mut(register) {
+						*register = value.into();
 					}
 				}
 				ExitReason::Halt { deadline } => {
@@ -243,17 +165,18 @@ impl VCpu for Cpu {
 	}
 }
 
-/// Blocks the thread of a halted vCPU until the TSC reaches `deadline` or the
-/// thread is unparked.
+/// Blocks the thread of a halted vCPU until [`arch::timestamp`] reaches `deadline`
+/// or the thread is unparked.
 fn halt(deadline: Option<u64>) {
 	let Some(deadline) = deadline else {
 		std::thread::park();
 		return;
 	};
 
-	let ticks = deadline.saturating_sub(unsafe { _rdtsc() });
-	let ticks_per_us = u64::from(crate::sys_get_processor_frequency());
-	std::thread::park_timeout(Duration::from_micros(ticks.div_ceil(ticks_per_us)));
+	let ticks = deadline.saturating_sub(arch::timestamp());
+	std::thread::park_timeout(Duration::from_micros(
+		ticks.div_ceil(arch::timestamp_ticks_per_us()),
+	));
 }
 
 #[allow(dead_code)]
@@ -278,9 +201,95 @@ impl Cpu {
 		self.backend.guest_registers_mut()
 	}
 
-	/// Translates a guest-physical address into a raw pointer into the host's
-	/// mapping of the guest's RAM (guest-physical `0` is at `mem.start_addr`).
-	fn guest_ptr<T>(&self, gpa: u64) -> *mut T {
-		(self.mem.start_addr.as_u64() + gpa) as *mut T
+	/// Handles a call of the uhyve hypercall interface
+	/// (<https://github.com/hermit-os/uhyve>) and breaks, if the guest exits.
+	///
+	/// `data` is either a scalar (exit code / byte) or the guest-physical address
+	/// of a parameter struct in guest RAM. An address outside of the RAM ends the
+	/// run with an error.
+	fn hypercall(
+		&mut self,
+		hypercall: HypercallAddress,
+		data: u64,
+	) -> Result<ControlFlow<()>, HypervisorError> {
+		/// Writes a single field of the parameters back to the guest.
+		macro_rules! set_field {
+			($params:ty, $field:ident, $value:expr) => {{
+				// Ties the type of the value to the type of the field
+				fn typed<T>(_field: fn($params) -> T, value: T) -> T {
+					value
+				}
+				let addr = data.wrapping_add(offset_of!($params, $field) as u64);
+				self.mem.write(addr, typed(|p| p.$field, $value))?;
+			}};
+		}
+
+		match hypercall {
+			HypercallAddress::Exit => return Ok(ControlFlow::Break(())),
+			HypercallAddress::SerialWriteByte => {
+				self.uart.lock().write_buffer(alloc::vec![data as u8]);
+			}
+			HypercallAddress::SerialWriteBuffer => {
+				// SAFETY: The struct consists of integers.
+				let p = unsafe { self.mem.read::<SerialWriteBufferParams>(data)? };
+				let buf = self.mem.read_bytes(p.buf.as_u64(), p.len)?;
+				self.uart.lock().write_buffer(buf);
+			}
+			HypercallAddress::FileWrite => {
+				// SAFETY: The struct consists of integers.
+				let p = unsafe { self.mem.read::<WriteParams>(data)? };
+				let ret = if p.fd == 1 || p.fd == 2 {
+					// stdout / stderr → console and the output stream.
+					let buf = self.mem.read_bytes(p.buf.as_u64(), p.len)?;
+					self.uart.lock().write_buffer(buf);
+					p.len as i64
+				} else {
+					-1 // host file I/O is not supported
+				};
+				set_field!(WriteParams, ret, ret);
+			}
+			// Host file I/O is not implemented; report an error so the
+			// guest fails gracefully instead of hanging.
+			HypercallAddress::FileRead => {
+				set_field!(ReadParams, ret, -1);
+			}
+			HypercallAddress::FileOpen => {
+				set_field!(OpenParams, ret, -1);
+			}
+			HypercallAddress::FileClose => {
+				set_field!(CloseParams, ret, -1);
+			}
+			HypercallAddress::FileLseek => {
+				set_field!(LseekParams, offset, -1);
+			}
+			HypercallAddress::FileUnlink => {
+				set_field!(UnlinkParams, ret, -1);
+			}
+			// No console input and no shared memory.
+			_ => {}
+		}
+
+		Ok(ControlFlow::Continue(()))
 	}
+
+	/// Returns the register of the serial port at `address`, or 0 for any other
+	/// address.
+	fn read_serial(&self, address: u64) -> u8 {
+		serial_register(address).map_or(0, |offset| self.uart.lock().read(offset))
+	}
+
+	/// Writes to the register of the serial port at `address` and ignores any
+	/// other address.
+	fn write_serial(&self, address: u64, value: u8) {
+		if let Some(offset) = serial_register(address) {
+			let _ = self.uart.lock().write(offset, value);
+		}
+	}
+}
+
+/// Returns the register offset, if `address` belongs to the serial port, which
+/// has 8 consecutive registers.
+fn serial_register(address: u64) -> Option<u16> {
+	let offset = address.checked_sub(arch::SERIAL_BASE)?;
+	(offset < 8).then_some(offset as u16)
 }
